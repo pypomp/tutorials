@@ -691,7 +691,7 @@ latex_table(
 
 Comparing Pypomp on GPU to compiled pomp on CPU for 36 iterated filtering runs.
 For the PanelPOMP model, we used the panelPomp extension of pomp [@breto25]. 
-Time is wall-clock for 36 CPU cores or one `{python} gpu_name.removesuffix(" Server Edition")` GPU.
+Time is the wall-clock time for 36 CPU cores or one `{python} gpu_name.removesuffix(" Server Edition")` GPU.
 Cores is 36$\times$ the ratio of the CPU and GPU wall time, estimating the equivalent throughput of a number of pomp CPU cores.
 Peak is the highest value for Cores obtained in the scaling tests of Appendix -@sec-scaling.
 :::
@@ -779,7 +779,6 @@ The panel model fits the same measles model to `{python} ", ".join(panel_cfg["un
 MPIF [@wheeler25] filters the towns sequentially within each iteration, so an iteration costs about four single-town iterations with the same number of particles in flight.
 This model tests the panel methods used in Appendix -@sec-big-measles-details.
 With the default XLA backend, its IF2 ratio of R pomp CPU time to GPU time is lower than for the London model because R runs it relatively fast, likely because the random variate generators in R can take a cheaper route for the smaller parameter values of the smaller towns.
-In @tbl-timing-full, it has the smallest ratio of panelPomp time to Pypomp CPU time and the largest ratio of Pypomp CPU time to Pypomp GPU time, for both IF2 and the particle filter, so most of its speedup comes from the GPU.
 
 **S&P 500.**
 The stochastic volatility model of @breto14 has `{python} f"{spx_n_obs:,}"` daily log returns and takes one step of its process model per observation, with a single normal draw.
