@@ -218,11 +218,23 @@ pomp_bench_version = timing["dacca"]["R"]["meta"]["pomp_version"]
 panelpomp_bench_version = timing["dacca"]["R"]["meta"]["panelPomp_version"]
 r_bench_version = timing["dacca"]["R"]["meta"]["r_version"]
 gpu_name = timing["dacca"]["gpu"]["meta"]["slurm"]["gpu_type"].replace("NVIDIA ", "")
+def short_cpu(meta):
+    return meta["hardware"]["cpu_model"].replace("Intel(R) Xeon(R) ", "").split(" CPU")[0]
+
+
 # R and Pypomp CPU runs used 36-core nodes, not all with the same processor.
-cpu_models = sorted({
-    r["meta"]["hardware"]["cpu_model"].replace("Intel(R) Xeon(R) ", "").split(" CPU")[0]
+cpu_specs = sorted({
+    (short_cpu(r["meta"]), r["meta"]["hardware"]["cpu_model"].split("@ ")[1].replace("GHz", " GHz"))
     for t in timing.values() for b, r in t.items() if b in ("R", "cpu")
 })
+cpu_models = [m for m, _ in cpu_specs]
+cpu_clocks = [c for _, c in cpu_specs]
+cpu_bench_desc = f"Intel Xeon {' or '.join(cpu_models)} processors"
+if len(cpu_models) > 1:
+    cpu_bench_desc += (
+        f" ({' and '.join(cpu_clocks)}, respectively; "
+        "the clock-speed difference is negligible for these comparisons)"
+    )
 # The tables put the default (XLA) and CuTe GPU runs side by side, so check
 # that they used the same GPU model, and that CuTe used Philox. (Their Pypomp
 # versions are checked by pypomp_version.)
@@ -462,6 +474,7 @@ tbl_samplers_version = pypomp_version("tbl-samplers", [
     (f"samplers/{job}", SAMPLER_FILES[job]["meta"].get("pypomp_version"))
     for job in SAMPLER_FILES
 ])
+sampler_cpu = short_cpu(SAMPLER_FILES["speed_cpu"]["meta"])
 
 # England and Wales measles fit (all 1,422 towns) on one GPU with the CuTe
 # backend and its Philox random number generator (quant
@@ -730,7 +743,7 @@ spx_obj.pfilter(J=1000, reps=10)
 \end{minipage}\par\medskip
 ```
 
-We compared Pypomp on a GPU with pomp on a CPU, noting that pomp has comparable speed to other high-performance CPU-based packages for POMP models [@fitzjohn20] when the pomp model code is compiled. 
+We compared Pypomp on an NVIDIA `{python} gpu_name.removesuffix(" Server Edition")` GPU with pomp on 36-core Intel Xeon `{python} " or ".join(cpu_models)` CPU nodes, noting that pomp has comparable speed to other high-performance CPU-based packages for POMP models [@fitzjohn20] when the pomp model code is compiled.
 @tbl-timing shows four models with different performance bottlenecks that can be encountered in practice (details in Appendix -@sec-benchmarks).
 Efficiency peaks when the GPU is saturated, and for small tasks CuTe's longer compilation can outweigh its faster iterations (Appendix -@sec-scaling).
 With `jax.random` samplers instead of `pypomp.random`, IF2 for the London measles model took `{python} f"{jax_sampler_slowdown:.0f}"` times longer (Appendix -@sec-samplers).
@@ -855,7 +868,7 @@ Wall-clock time in seconds for IF2 and for particle filter (PF) evaluation descr
 
 @tbl-timing benchmarks Pypomp `{python} tbl_timing_full_version` against pomp `{python} pomp_bench_version` and panelPomp `{python} panelpomp_bench_version`.
 R pomp and Pypomp run the same workload in a given benchmark.
-CPU runs used 36-core nodes with Intel Xeon `{python} " or ".join(cpu_models)` processors, and GPU runs used one NVIDIA `{python} gpu_name`.
+CPU runs used 36-core nodes with `{python} cpu_bench_desc`, and GPU runs used one NVIDIA `{python} gpu_name`.
 Each benchmark runs `{python} wl_nstarts` IF2 searches from the same starting points and then runs replicate particle filters at each search's IF2 estimate, with as many particles per filter as per search.
 The cholera and both measles benchmarks use `{python} f"{wl_np:,}"` particles, `{python} wl_nfitr` IF2 iterations, and `{python} wl_nreps` particle filter replicates, and the S&P 500 benchmark uses `{python} f"{spx_np:,}"` particles, `{python} spx_nfitr` iterations, and `{python} spx_nreps` replicates.
 
@@ -873,7 +886,7 @@ At its peak throughput in the scaling tests (Appendix -@sec-scaling), one GPU ru
 
 @tbl-libraries benchmarks the PF workloads of @tbl-timing-full in other Python PF libraries, with each model written as a user of that library would write it.
 Every library runs the bootstrap PF with the same number of particles and filtering operations as in @tbl-timing-full.
-The GPU libraries ran on one `{python} gpu_name`, the GPU model used in @tbl-timing, with `{python} lib_release_text`, but each library's timing script ran separately from the benchmarks in @tbl-timing-full, so the Pypomp times in the two tables are not identical.
+The GPU libraries ran on one `{python} gpu_name`, the GPU model used in @tbl-timing, with `{python} lib_release_text`.
 Dynamax [@linderman25] is not included in this comparison since its only particle filter is a Rao--Blackwellized filter for switching linear Gaussian models.
 
 
@@ -926,11 +939,11 @@ tbl = latex_table(
     [
         " & \\multicolumn{7}{c}{1 GPU} & \\multicolumn{3}{c}{36 CPU cores} \\\\",
         "\\cmidrule(lr){2-8} \\cmidrule(lr){9-11}",
-        " & \\multicolumn{2}{c}{Pypomp} & \\multicolumn{2}{c}{\\texttt{pfjax}$^\\ddagger$} "
-        "& \\multicolumn{2}{c}{\\texttt{cuthbert}$^\\ddagger$} & & & & \\\\",
+        " & \\multicolumn{2}{c}{Pypomp} & \\multicolumn{2}{c}{\\texttt{pfjax}} "
+        "& \\multicolumn{2}{c}{\\texttt{cuthbert}} & & & & \\\\",
         "\\cmidrule(lr){2-3} \\cmidrule(lr){4-5} \\cmidrule(lr){6-7}",
         "\\raisebox{2ex}[0pt][0pt]{Model} & XLA & CuTe & JR & PR & JR & PR "
-        "& \\texttt{pydpf} & \\texttt{particles}$^\\dagger$ & \\texttt{pypfilt}$^\\dagger$ & Pypomp \\\\",
+        "& \\texttt{pydpf} & \\texttt{particles} & \\texttt{pypfilt} & Pypomp \\\\",
     ],
     rows,
 )
@@ -939,7 +952,7 @@ tbl = latex_table(
 Markdown(tbl.data.replace("\\setlength{\\tabcolsep}{4pt}", "\\footnotesize\\setlength{\\tabcolsep}{2pt}"))
 ```
 
-Wall-clock time in seconds for the particle filter benchmarks of @tbl-timing-full in Pypomp `{python} tbl_libraries_version` with its default XLA backend and with its CuTe backend and Philox generator, `pfjax` `{python} lib_version["pfjax"]`, `cuthbert` `{python} lib_version["cuthbert"]` (JAX), `pydpf` `{python} lib_version["pydpf"]` (PyTorch, with `torch.compile`), `particles` `{python} lib_version["particles"]`, and `pypfilt` `{python} lib_version["pypfilt"]` (NumPy). GPU times are from one `{python} gpu_name`; for each model, the first row is the time for a call with the filter already compiled, and the second row, in parentheses, is the first call, which includes JIT compilation. $^\ddagger$On the measles models, `pfjax` and `cuthbert` ran once with the `jax.random` samplers (JR) and once with the `pypomp.random` samplers (PR) that Pypomp uses in their per-particle steps (Appendix -@sec-samplers); the cholera and S&P 500 models draw only normal variables, so their one time is under JR. $^\dagger$`particles` and `pypfilt` run only on CPUs; their times are the time for one filter on one core, multiplied by the number of filters and divided by 36. The last column is Pypomp (default XLA backend) on a 36-core CPU node, measured in the benchmarks of @tbl-timing-full. `{python} version_warning("tbl-libraries")`
+Wall-clock time in seconds for the particle filter benchmarks of @tbl-timing-full in Pypomp `{python} tbl_libraries_version` with its default XLA backend and with its CuTe backend and Philox generator, `pfjax` `{python} lib_version["pfjax"]`, `cuthbert` `{python} lib_version["cuthbert"]` (JAX), `pydpf` `{python} lib_version["pydpf"]` (PyTorch, with `torch.compile`), `particles` `{python} lib_version["particles"]`, and `pypfilt` `{python} lib_version["pypfilt"]` (NumPy). GPU times are from one `{python} gpu_name`; for each model, the first row is the time for a call with the filter already compiled, and the second row, in parentheses, is the first call, which includes JIT compilation. On the measles models, `pfjax` and `cuthbert` ran once with the `jax.random` samplers (JR) and once with the `pypomp.random` samplers (PR) that Pypomp uses in their per-particle steps (Appendix -@sec-samplers); the cholera and S&P 500 models draw only normal variables, so their one time is under JR. `particles` and `pypfilt` run only on CPUs; their times are the time for one filter on one core, multiplied by the number of filters and divided by 36. The last column is Pypomp (default XLA backend) on a 36-core CPU node, measured in the benchmarks of @tbl-timing-full. `{python} version_warning("tbl-libraries")`
 :::
 
 @tbl-libraries gives two times for each GPU library: a call with the filter already compiled, and the first call, which includes JIT compilation.
@@ -1140,7 +1153,7 @@ latex_table(
 )
 ```
 
-Time in milliseconds for 1,000,000 draws from `pypomp.random` in Pypomp `{python} tbl_samplers_version` and `jax.random`, on one GPU and on one CPU core, with parameters spread across the values where the samplers switch algorithms. Ratio is the `jax.random` time divided by the `pypomp.random` time. `jax.random` has no negative binomial sampler. Max $W_1/\sigma$ is the largest Wasserstein distance between `pypomp.random` draws and draws from `jax.random` (or `scipy.stats` for the negative binomial) over a grid of parameter values, relative to the standard deviation. `{python} version_warning("tbl-samplers")`
+Time in milliseconds for 1,000,000 draws from `pypomp.random` in Pypomp `{python} tbl_samplers_version` and `jax.random`, on one GPU and on one Intel Xeon `{python} sampler_cpu` CPU core, with parameters spread across the values where the samplers switch algorithms. Ratio is the `jax.random` time divided by the `pypomp.random` time. `jax.random` has no negative binomial sampler. Max $W_1/\sigma$ is the largest Wasserstein distance between `pypomp.random` draws and draws from `jax.random` (or `scipy.stats` for the negative binomial) over a grid of parameter values, relative to the standard deviation. `{python} version_warning("tbl-samplers")`
 :::
 
 `jax.random` draws Poisson, binomial, and gamma random variables with rejection samplers, which loop a random number of times per draw.
