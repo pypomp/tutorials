@@ -1100,7 +1100,8 @@ For this model, adding searches beats adding particles per search at a given tot
 Consequently, there is not a large difference in speed between adding searches or particles per search on the GPU in terms of scaling with total particles.
 
 The results above use JAX's default XLA compiler, which runs each Euler step of the process model as a sequence of GPU kernels that pass intermediate values through GPU memory.
-Pypomp `{python} fig_scaling_version` also has an optional CuTe backend, which uses the CuTe DSL of NVIDIA's CUTLASS library [@thakkar23; @cecka26] to translate the process and measurement models into CUDA kernels that keep each particle's state on the chip between observations, and draws random numbers with Pypomp's implementation of the Philox4x32-10 generator of @salmon11.
+Alternatively, we can use Pypomp's optional CuTe backend, which is faster after compilation due to using the CuTe DSL of NVIDIA's CUTLASS library [@thakkar23; @cecka26] to translate the process and measurement models into CUDA kernels that keep each particle's state on the chip between observations. 
+We achieve even more speed by drawing random numbers with Pypomp's implementation of the Philox4x32-10 generator of @salmon11.
 We reran the same scaling tests with this backend, extended to as many as `{python} f"{max(s['total_particles_mif'].max() for s in scaling_cute.values()) / 1e6:.1f}"` million particles.
 Its compilation takes longer, `{python} f"{cute_compile_s[0]:.0f}"` to `{python} f"{cute_compile_s[1]:.0f}"` seconds per configuration against `{python} f"{xla_compile_s[0]:.0f}"` to `{python} f"{xla_compile_s[1]:.0f}"` seconds for XLA, but its IF2 iterations are faster, and its highest throughput matches `{python} f"{min(peak_r_cores_cute.values()):,.0f}"` to `{python} f"{max(peak_r_cores_cute.values()):,.0f}"` CPU cores running R, the CuTe peak column of @tbl-timing.
 CuTe's throughput keeps rising to much larger sizes than XLA's (@fig-scaling).
