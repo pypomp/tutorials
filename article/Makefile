@@ -21,7 +21,7 @@ SOURCE = source
 # Use the environment managed by the parent uv project for Quarto execution.
 export QUARTO_PYTHON ?= $(abspath $(VENV_PYTHON))
 
-.PHONY: venv quant
+.PHONY: venv quant arxiv
 
 # Fetch the pypomp/quant benchmark results at the commit pinned by the
 # submodule. To use newer results, check out a new commit in quant/ and
@@ -75,6 +75,18 @@ fresh: clean
 
 skip_code:
 	quarto render ms.qmd --to pdf --no-execute
+
+arxiv: ms.tex
+	$(PDFLATEX) ms
+	$(BIBTEX) ms
+	$(PDFLATEX) ms
+	$(PDFLATEX) ms
+	tar -czvf arxiv-submission.tar.gz \
+		ms.tex \
+		ms.bbl \
+		jmlr2e.sty \
+		custom_commands.tex \
+		ms_files/figure-pdf/*.pdf
 
 # Create or sync virtual Python environment
 venv:
