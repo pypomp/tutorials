@@ -5,6 +5,7 @@ author:
     affiliations:
       - name: University of Michigan
         department: Department of Statistics
+        address: 323 West Hall, 1085 South University, Ann Arbor, MI 48109-1107
     email: aaronabk@umich.edu   
   - name: Jun Chen
     affiliations:
@@ -30,11 +31,13 @@ author:
     affiliations:
       - name: University of Michigan
         department: Department of Statistics
+        address: 323 West Hall, 1085 South University, Ann Arbor, MI 48109-1107
     email: kunyanghe@umich.edu   
   - name: Jonathan Terhorst
     affiliations:
       - name: University of Michigan
         department: Department of Statistics
+        address: 323 West Hall, 1085 South University, Ann Arbor, MI 48109-1107
     email: jonth@umich.edu   
   - name: Aaron A. King
     affiliations:
@@ -50,8 +53,9 @@ author:
     affiliations:
       - name: University of Michigan
         department: Department of Statistics
+        address: 323 West Hall, 1085 South University, Ann Arbor, MI 48109-1107
     email: ionides@umich.edu   
-keywords: [Hidden Markov Model, State Space Model, Likelihood, Particle Filter]
+keywords: [Hidden Markov Model, State Space Model, Likelihood, Particle Filter, Sequential Monte Carlo]
 number-sections: true 
 format:
   pdf:
@@ -72,7 +76,7 @@ header-includes:
   - \newcommand{\eic}[1]{\textcolor{orange}([#1])}
   - \newcommand{\giventh}{\, ; \,}
   - \newcommand{\prob}{P}
-  - '\ShortHeadings{Pypomp: Inference for POMP models in Python with JAX}{Abkemeier et al.}'
+  - '\ShortHeadings{Pypomp: POMP model inference in Python with JAX}{Abkemeier et al.}'
   - '\firstpageno{1}'
 ---
 ```{python}
@@ -753,12 +757,10 @@ Once compiled, Pypomp was the fastest of these GPU libraries on all four models:
 
 # Governance and Acknowledgments {#sec-conclusion}
 
-The source code for Pypomp is openly available at <https://github.com/pypomp/pypomp>.
-The project is run by the Pypomp organization (<https://github.com/pypomp>) under democratic governance rules that welcome new developers and community contributions.
-The Pypomp project is supported by National Science Foundation grants OAC-2607869 and OAC-2607870. 
-The developers acknowledge coding assistance from artificial intelligence models by OpenAI, Anthropic, and Google.
-Validation of the code, including cross-checks against pomp for the `spx`, `dhaka`, and `UKMeasles` models, is at <https://github.com/pypomp/quant>.
-Unit tests at <https://github.com/pypomp/pypomp> include validation on a linear Gaussian model.
+The source code and unit tests (including linear Gaussian validation) are at <https://github.com/pypomp/pypomp>, and cross-checks against pomp for `spx`, `dhaka`, and `UKMeasles` are at <https://github.com/pypomp/quant>.
+The project is run by the Pypomp organization (<https://github.com/pypomp>) under democratic governance rules welcoming community contributions.
+This work is supported by National Science Foundation grants OAC-2607869 and OAC-2607870.
+The developers acknowledge coding assistance from AI models by OpenAI, Anthropic, and Google.
 
 # References {.unnumbered}
 

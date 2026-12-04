@@ -45,7 +45,7 @@ $for(by-author)$
   $endif$
 $endfor$
 \AND
-\addr $for(affiliations)$\textsuperscript{$it.number$}$it.name$$if(it.department)$, $it.department$$endif$$sep$; $endfor$
+\addr $for(affiliations)$\textsuperscript{$it.number$}$it.name$$if(it.department)$, $it.department$$endif$$if(it.address)$, $it.address$$endif$$sep$; $endfor$
 }
 
 \editor{} % Set editor here if needed
