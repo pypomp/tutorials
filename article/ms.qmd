@@ -32,7 +32,7 @@ author:
       - name: University of Michigan
         department: Department of Statistics
         address: 323 West Hall, 1085 South University, Ann Arbor, MI 48109-1107
-    email: kunyanghe@umich.edu   
+    email: hkunyang@umich.edu   
   - name: Jonathan Terhorst
     affiliations:
       - name: University of Michigan
