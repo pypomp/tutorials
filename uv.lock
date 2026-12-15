@@ -1794,7 +1794,7 @@ wheels = [
 
 [[package]]
 name = "pypomp"
-version = "1.4.0"
+version = "1.5.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "cloudpickle" },
@@ -1804,9 +1804,9 @@ dependencies = [
     { name = "scipy" },
     { name = "xarray" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/ad/1a/484ef45d80b486b6cea29651cfc16ce1b876e909eedb9b9ee42e6b1c0ab7/pypomp-1.4.0.tar.gz", hash = "sha256:7c677087260e2f7d19c2d2793986a35ab33b6e95644a262cea6643bdaebed50e", size = 7518955, upload-time = "2026-11-06T20:10:30.325Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/f9/d6/1722d30600aee7ca0f60c3ec40a1ae55e69c7f6f6844f877add9dba76750/pypomp-1.5.0.tar.gz", hash = "sha256:91f050047285c87e8c4ae9d06484fbf310b722e82c82b17bae872ac48fdbf426", size = 7544229, upload-time = "2026-12-12T19:54:42.352Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/1d/23/f5f0a76ab450b8a9af05b1ff76d6836724db8371dcd524e8c836cbbd10ff/pypomp-1.4.0-py3-none-any.whl", hash = "sha256:c7659f03d7b5a73f10d22ee2457d7ec327ab144c919d31f2e88dc034b0c29897", size = 6482019, upload-time = "2026-11-06T20:10:28.158Z" },
+    { url = "https://files.pythonhosted.org/packages/45/66/97bf5a9acadc6a60c84fc789def326b9c4beda408e2666210992bf9eed7f/pypomp-1.5.0-py3-none-any.whl", hash = "sha256:61b162d106643befb74fb30ea211fd023a39762d3bdea3a72d91fa030b8c8528", size = 6491059, upload-time = "2026-12-12T19:54:40.237Z" },
 ]
 
 [[package]]
@@ -1852,7 +1852,7 @@ requires-dist = [
     { name = "numpy", specifier = ">=2.0.0" },
     { name = "pandas", specifier = ">=2.2.0" },
     { name = "plotnine", specifier = ">=0.14.0" },
-    { name = "pypomp", specifier = ">=1.4.0" },
+    { name = "pypomp", specifier = ">=1.5.0" },
     { name = "scipy", specifier = ">=1.14.0" },
     { name = "seaborn", specifier = ">=0.13.0" },
     { name = "statsmodels", specifier = ">=0.14.0" },

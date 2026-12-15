@@ -257,17 +257,23 @@ def _london_run(backend):
     return times, json.loads((d / "latest.json").read_text())
 
 
-# R is pomp; gpu_jax and gpu are pypomp with jax.random and pypomp.random samplers.
-london = {b: _london_run(b) for b in ["R", "gpu_jax", "gpu"]}
+# R is pomp. The others are pypomp on the GPU with the default XLA backend:
+# gpu_jax uses jax.random's exact samplers, gpu_jax_approx its approximate
+# Poisson and gamma samplers (jax.random has no approximate binomial, so the
+# binomial draws still come from pypomp.random), and gpu uses pypomp.random.
+london = {b: _london_run(b) for b in ["R", "gpu_jax", "gpu_jax_approx", "gpu"]}
 london_cfg = london["R"][1]["run_config"]
 _cfg_keys = ["UNIT", "NP", "NFITR", "NSTARTS", "NREPS"]
 for _b, (_, _meta) in london.items():
     assert all(_meta["run_config"][k] == london_cfg[k] for k in _cfg_keys), _b
-_jax_meta, _fast_meta = london["gpu_jax"][1], london["gpu"][1]
-assert (_jax_meta["run_config"]["SAMPLERS"], _fast_meta["run_config"]["SAMPLERS"]) == ("jax", "fast")
-for _k in ["pypomp_version", "backend"]:
-    assert _jax_meta[_k] == _fast_meta[_k], _k
-assert _jax_meta["slurm"]["gpu_type"] == _fast_meta["slurm"]["gpu_type"]
+_fast_meta = london["gpu"][1]
+for _b, _samplers in [("gpu_jax", "jax"), ("gpu_jax_approx", "jax_approx"), ("gpu", "fast")]:
+    _meta = london[_b][1]
+    assert _meta["run_config"]["SAMPLERS"] == _samplers, _b
+    for _k in ["pypomp_version", "backend"]:
+        assert _meta[_k] == _fast_meta[_k], (_b, _k)
+    assert _meta["backend"] == "default", _b
+    assert _meta["slurm"]["gpu_type"] == _fast_meta["slurm"]["gpu_type"], _b
 
 # Task time is IF2 plus the particle filter. Pypomp's first pfilter call includes
 # JIT compilation, which counts here; R has no warm-up, so it has only one call.
@@ -278,6 +284,13 @@ london_min = {
 london_gpu = _fast_meta["slurm"]["gpu_type"].removeprefix("NVIDIA ")
 london_r_cores = london["R"][1]["hardware"]["cores"]
 jax_sampler_slowdown = london_min["gpu_jax"] / london_min["gpu"]
+jax_approx_slowdown = london_min["gpu_jax_approx"] / london_min["gpu"]
+# The text says the exact jax.random samplers are much slower and the
+# approximate ones a little slower than pypomp.random.
+assert jax_sampler_slowdown > 5 and 1 < jax_approx_slowdown < 1.5, (
+    jax_sampler_slowdown,
+    jax_approx_slowdown,
+)
 ```
 
 One trick is that it runs the PRNG in one big, more efficient batch.
@@ -286,42 +299,84 @@ This tells `pypomp` to pass in values for the whole particle swarm, so `X_` and 
 Because `pypomp` still passes a single key into `rproc`, all of the PRNG can be done with one call to `jax.random.uniform`, which are then passed into wrappers (from `smp`) for the approximate inverse cumulative distribution functions (CDFs) from `pypomp.random`.
 This change allows `mif` to run about 50% faster on a GPU with this model.
 
-We don't use the the standard `jax.random` samplers because they use algorithms with extensive branching logic, which must be executed sequentially on GPUs, severely impacting performance.
-In contrast, the samplers in `pypomp.random` utilize approximate inverse CDFs that avoid most of this branching logic [@giles2016; @giles2024; @temme1992]. 
-In the London benchmark below, using the standard JAX samplers makes `pypomp` `{python} f"{jax_sampler_slowdown:.0f}"` times slower.
-The functions `jax.random.normal` and `jax.random.uniform` are among the exceptions that are highly optimized; they are perfectly fine to use.
+We don't use the default (`method="exact"`) `jax.random` samplers for the Poisson, binomial, and gamma distributions because they use rejection sampling, which loops a random number of times per draw.
+On a GPU, every particle in a group waits for the slowest one, which severely impacts performance.
+In the London benchmark below, these samplers make `pypomp` `{python} f"{jax_sampler_slowdown:.0f}"` times slower.
+`jax.random` also has approximate Poisson and gamma samplers without these loops (`method="approximate"`), but it has none for the binomial.
+The samplers in `pypomp.random` cover all three distributions with approximate inverse CDFs that avoid most branching [@giles2016; @giles2024; @temme1992].
+They are also faster and more accurate than the approximate `jax.random` samplers: using those for the Poisson and gamma draws makes the London benchmark `{python} f"{(jax_approx_slowdown - 1) * 100:.0f}"`% slower.
+The functions `jax.random.normal` and `jax.random.uniform` are highly optimized; they are perfectly fine to use.
 
 `smp` is the module `pypomp.models.measles._samplers`, reproduced here:
 
 ```{python}
 #| label: samplers
-from pypomp.random import binominv, gammainv, poissoninv
+import jax.numpy as jnp
+import numpy as np
+from jax import lax
+from jax._src import dtypes
+
+from pypomp.random import binominv, poissoninv
+from pypomp.random._ndtri import ndtri
+from pypomp.random.gamma import _log_rational_quantile
 
 GAMMA_ADJ = 3  # Same adjustment count as fast_gamma's default.
 N_GAMMA_UNIFORMS = 1 + GAMMA_ADJ
 U_MAX = float(np.nextafter(np.float32(1.0), np.float32(0.0)))
+_SQRT2 = float(np.sqrt(2.0))
+
+
+def _normal_from_uniform(u, dtype):
+    """Map uniform ``u`` in (0, 1) to a standard normal variate."""
+    if dtypes.finfo(dtype).bits > 32:
+        return ndtri(u)
+    u_sym = (u - jnp.array(0.5, dtype=dtype)) * jnp.array(2.0, dtype=dtype)
+    return jnp.array(_SQRT2, dtype=dtype) * lax.erf_inv(u_sym)
 
 
 def gamma(u, alpha):
-    """fast_gamma from ``N_GAMMA_UNIFORMS`` rows of uniforms ``u``."""
-    u = jnp.clip(u, 1e-7, 1.0 - 1e-7)
-    alpha = jnp.broadcast_to(alpha, u.shape[1:])
-    x = gammainv(u[0], alpha + GAMMA_ADJ)
-    idx = jnp.arange(GAMMA_ADJ - 1, -1, -1, dtype=u.dtype)[:, None]
-    return x * jnp.prod(jnp.power(u[1:], 1.0 / (alpha + idx)), axis=0)
+    """fast_gamma (rational) from ``N_GAMMA_UNIFORMS`` rows of uniforms ``u``."""
+    dtype = u.dtype
+    eps = float(jnp.finfo(dtype).eps)
+    half_eps = 0.5 * eps
+    u_max = float(np.nextafter(np.array(1.0, dtype=dtype), np.array(0.0, dtype=dtype)))
+    alpha = jnp.broadcast_to(jnp.asarray(alpha, dtype=dtype), u.shape[1:])
+    alpha_base = alpha + jnp.array(GAMMA_ADJ, dtype=dtype)
+    u_base = jnp.clip(u[0] + jnp.array(half_eps, dtype=dtype), half_eps, u_max)
+    x_norm = _normal_from_uniform(u_base, dtype)
+    z = _log_rational_quantile(x_norm, alpha_base, dtype)
+    # Stuart (1962) shape-boosting identity in log-space.
+    for j in range(GAMMA_ADJ):
+        u_j = jnp.minimum(u[j + 1], 1.0 - eps)
+        z = z + jnp.log1p(-u_j) / (alpha + jnp.array(j, dtype=dtype))
+    return alpha_base * jnp.exp(z)
 
 
 def poisson(u, lam):
-    """fast_poisson, from pre-drawn uniforms."""
-    lam = jnp.broadcast_to(lam, u.shape)
-    x = poissoninv(jnp.minimum(u, U_MAX), lam)
-    return jnp.minimum(x, lam + 10.0 * jnp.sqrt(jnp.maximum(lam, 1.0)))
+    """fast_poisson (rational) from pre-drawn uniforms."""
+    dtype = u.dtype
+    half_eps = 0.5 * float(jnp.finfo(dtype).eps)
+    u_max = float(np.nextafter(np.array(1.0, dtype=dtype), np.array(0.0, dtype=dtype)))
+    lam = jnp.broadcast_to(jnp.asarray(lam, dtype=dtype), u.shape)
+    is_zero = lam == 0.0
+    lam_pos = jnp.where(is_zero, jnp.array(1.0, dtype=dtype), lam)
+    u_centered = jnp.clip(u + jnp.array(half_eps, dtype=dtype), half_eps, u_max)
+    x = poissoninv(u_centered, lam_pos, method="rational")
+    return jnp.where(is_zero, jnp.array(0.0, dtype=dtype), x)
 
 
 def binom(u, n, p):
-    """fast_binomial, from pre-drawn uniforms."""
-    u = jnp.clip(u, jnp.finfo(u.dtype).tiny, U_MAX)
-    return binominv(u, n, jnp.broadcast_to(jnp.clip(p, 0.0, 1.0), u.shape))
+    """fast_binomial (rational) from pre-drawn uniforms."""
+    dtype = u.dtype
+    half_eps = 0.5 * float(jnp.finfo(dtype).eps)
+    u_max = float(np.nextafter(np.array(1.0, dtype=dtype), np.array(0.0, dtype=dtype)))
+    u_centered = jnp.clip(u + jnp.array(half_eps, dtype=dtype), half_eps, u_max)
+    return binominv(
+        u_centered,
+        n,
+        jnp.broadcast_to(jnp.clip(p, 0.0, 1.0), u.shape),
+        method="rational",
+    )
 
 
 def euler_probs(r0, r1, dt):
@@ -385,33 +440,36 @@ assert all(
 )
 ```
 
-These helpers are lightweight wrappers around the inverse CDF functions `gammainv`, `poissoninv`, and `binominv` in `pypomp.random`.
-The full `pypomp.random` samplers (`fast_gamma`, `fast_poisson`, and `fast_binomial`) call `jax.random.uniform` internally, so we use the bare inverse CDF functions directly to allow for larger batch draws.
+These helpers are lightweight versions of the default (`method="rational"`) samplers `fast_gamma`, `fast_poisson`, and `fast_binomial` in `pypomp.random`, which evaluate rational approximations to the inverse CDFs.
+The full samplers call `jax.random.uniform` internally, so the helpers instead apply the same inverse CDFs to uniforms drawn beforehand, which allows for larger batch draws.
 The `smp` helpers also strip out some of the checks in the full `pypomp.random` samplers, such as dtype validation and the handling of invalid parameters like negative Poisson rates.
 These checks are useful, but they are unnecessary when the model code is carefully validated.
 All of these choices come together to make the code run quite fast.
 
 The following table, from our quant tests, includes execution times for a POMP task that involved fitting a model to the London time series with IF2 (`{python} london_cfg["NSTARTS"]` searches of `{python} london_cfg["NFITR"]` iterations) and then evaluating each estimate with `{python} london_cfg["NREPS"]` particle filters, all with `{python} f"{london_cfg['NP']:,}"` particles.
-Without the inverse polynomial approximations, `pypomp` on a GPU is only about `{python} f"{london_min['R'] / london_min['gpu_jax']:.0f}"` times faster than `pomp` on `{python} london_r_cores` CPU cores.
-With them, it is about `{python} f"{london_min['R'] / london_min['gpu']:.0f}"` times faster.
+With the exact `jax.random` samplers, `pypomp` on a GPU is only about `{python} f"{london_min['R'] / london_min['gpu_jax']:.0f}"` times faster than `pomp` on `{python} london_r_cores` CPU cores.
+With the `pypomp.random` samplers, it is about `{python} f"{london_min['R'] / london_min['gpu']:.0f}"` times faster.
 
 ```{python}
 #| label: speed-comparison-table
 #| echo: false
 #| output: asis
 _rows = [
-    ("`pomp`", "Standard", f"{london_r_cores} CPU cores", london_min["R"]),
-    ("`pypomp`", "Standard", london_gpu, london_min["gpu_jax"]),
-    ("`pypomp`", "Poly approximation", london_gpu, london_min["gpu"]),
+    ("`pomp`", "`pomp`", f"{london_r_cores} CPU cores", london_min["R"]),
+    ("`pypomp`", "`jax.random`, exact", london_gpu, london_min["gpu_jax"]),
+    ("`pypomp`", "`jax.random`, approximate^†^", london_gpu, london_min["gpu_jax_approx"]),
+    ("`pypomp`", "`pypomp.random`", london_gpu, london_min["gpu"]),
 ]
-print("| Package | Method | Device | Task Time (minutes) |")
+print("| Package | Samplers | Device | Task Time (minutes) |")
 print("|:---|:---:|:---:|---:|")
-for _pkg, _method, _device, _minutes in _rows:
-    print(f"| {_pkg} | {_method} | {_device} | {_minutes:.1f} |")
+for _pkg, _samplers, _device, _minutes in _rows:
+    print(f"| {_pkg} | {_samplers} | {_device} | {_minutes:.2f} |")
 print()
 print(
     f": Speed comparison using the @he2010 London measles model, with `pypomp` "
-    f"{_fast_meta['pypomp_version']} and `pomp` {london['R'][1]['pomp_version']} "
+    f"{_fast_meta['pypomp_version']} (default XLA backend) and `pomp` "
+    f"{london['R'][1]['pomp_version']}. "
+    "^†^Approximate Poisson and gamma samplers; the binomial draws use `pypomp.random`. "
     "{#tbl-speed-comparison}"
 )
 ```
@@ -420,25 +478,38 @@ print(
 #| label: sampler-accuracy
 #| echo: false
 # Sampler accuracy from quant's sampler test, read from the article/quant submodule.
+# Each sampler is a deterministic function of float32 uniforms, so quant computes
+# the Wasserstein-1 distance W1 between its distribution and the true one exactly.
 _acc = json.loads(
     Path("../article/quant/tests/samplers/results/accuracy_rl3.json").read_text()
 )
-_w = {d: pd.DataFrame(_acc["wasserstein"][d]["rows"]) for d in ["poisson", "binomial", "gamma"]}
-acc_n = _acc["meta"]["run_config"]["N_ACC"]
 acc_version = _acc["meta"]["pypomp_version"]
-acc_grid = min(len(df) for df in _w.values())
-# Largest Wasserstein-1 distance over the grid, in units of the reference sd, for
-# pypomp vs. jax.random and for two independent jax.random samples (the noise floor).
-acc_w_pp = max((df["w_pp"] / df["sd"]).max() for df in _w.values())
-acc_w_ref = max((df["w_ref"] / df["sd"]).max() for df in _w.values())
-# Largest fraction of uniforms for which poissoninv or binominv misses the exact quantile.
-acc_miss = max(r["rate"] for k in ["poisson", "binomial"] for r in _acc["miss_rates"][k])
+_det = _acc["deterministic"]
+assert list(_det) == ["poisson", "binomial", "gamma"], list(_det)
+
+
+def _max_w1(dist, method):
+    """Largest W1 over the parameter grid, in units of the true standard deviation."""
+    rows = [r for r in _det[dist]["rows"] if r["method"] == method]
+    return max(r["w1"] / r["sd"] for r in rows) if rows else None
+
+
+acc_grid = min(len({r["value"] for r in v["rows"]}) for v in _det.values())
+# pypomp.random's default (rational) samplers, and jax.random's approximate ones
+# (Poisson and gamma only).
+acc_w_pp = max(_max_w1(d, "pypomp rational") for d in _det)
+acc_gain = [
+    _max_w1(d, "jax approx") / _max_w1(d, "pypomp rational")
+    for d in _det
+    if _max_w1(d, "jax approx") is not None
+]
+assert len(acc_gain) == 2 and min(acc_gain) > 1, acc_gain
 ```
 
 Despite using approximations, these samplers are quite accurate, as indicated by our [quant tests](https://pypomp.github.io/quant/tests/samplers/report.html) with `pypomp` `{python} acc_version`.
-Across `{python} acc_grid` parameter values for each of the gamma, Poisson, and binomial samplers, the Wasserstein-1 distance between `{python} f"{acc_n:,}"` `pypomp.random` draws and `{python} f"{acc_n:,}"` `jax.random` draws is at most `{python} f"{acc_w_pp:.2%}"` of a standard deviation.
-That is about the same as the `{python} f"{acc_w_ref:.2%}"` between two independent samples from `jax.random`, so the difference is mostly Monte Carlo noise.
-The inverse CDFs `poissoninv` and `binominv` also return the exact quantile for all but at most `{python} f"{acc_miss:.3%}"` of the uniforms queried.
+Since each sampler is a deterministic function of uniform random numbers, the tests compute the Wasserstein-1 distance between the sampler's distribution and the true distribution exactly, at `{python} acc_grid` or more parameter values for each of the gamma, Poisson, and binomial samplers.
+For `pypomp.random`, this distance is at most `{python} f"{acc_w_pp:.4%}"` of a standard deviation.
+The approximate `jax.random` Poisson and gamma samplers are `{python} f"{min(acc_gain):.0f}"` to `{python} f"{max(acc_gain):.0f}"` times further from the true distribution.
 
 ## 3. Configuring the Estimation Algorithm (MPIF)
 
@@ -543,9 +614,68 @@ The run directory `results/2026-10-05_134449_u1422_L4_d001_reps36/` contains a c
 That script relies on a helper package, `pymeasles`, which is not part of this repository. 
 The script `big_measles.py` in this directory runs the same search without it.
 
+```{python}
+#| label: big-timing
+#| echo: false
+# Timings of the level 4 search, read from quant's tests/panel_measles/big_timing
+# (the same run ../article/ms.qmd uses). latest_rl4.json holds the CuTe rerun and,
+# under "reference", the stage times of the original XLA run whose results are below.
+import math
+
+_big = json.loads(
+    Path(
+        "../article/quant/tests/panel_measles/big_timing/results/gpu_cute/latest_rl4.json"
+    ).read_text()
+)
+assert _big["backend"] == "cute" and _big["cute_rng"] == "philox", _big["backend"]
+big_par = {k.lower(): v for k, v in _big["run_config"].items()}
+assert big_par["run_level"] == 4 and big_par["n_units"] == 1422, big_par
+_ref = _big["reference"]
+assert "2026-10-05_134449_u1422_L4_d001_reps36" in _ref["source"], _ref["source"]
+big_versions = {"xla": _ref["pypomp_version"], "cute": _big["pypomp_version"]}
+_stages = ["mif", "pfilter_eval1", "pfilter_final"]
+big_s = {
+    "xla": {k: _ref["stage_wall_s"][k] for k in _stages},
+    "cute": {k: _big["stage_wall_s"][k] for k in _stages},
+}
+for _b in big_s:
+    big_s[_b]["total"] = sum(big_s[_b][k] for k in _stages)
+
+# R estimate, as in ../article/ms.qmd: panelPomp's cost on quant's 4-town panel
+# (same period and time step, 36 cores), scaled linearly in particles, IF2
+# iterations, and towns. IF2 chains run one per core; the particle filters are
+# spread over the cores.
+_R_CORES = 36
+_pr_dir = Path("../article/quant/tests/panel_measles/timing/results/R")
+_pr_t = pd.read_csv(_pr_dir / "timings.csv").set_index("phase")["time_seconds"]
+_pr_meta = json.loads((_pr_dir / "latest.json").read_text())
+_pr = _pr_meta["run_config"]
+assert _pr_meta["hardware"]["cores"] == _R_CORES
+_n_small = len(_pr["units"])
+_r_mif_cost = _pr_t["mif"] / (_pr["NP_FITR"] * _pr["NFITR"] * _n_small)
+_r_pf_cost = _pr_t["pfilter_warm"] / (
+    _pr["NSTARTS"] * _pr["NREPS_EVAL"] / _R_CORES * _pr["NP_EVAL"] * _n_small
+)
+_n_big = big_par["n_units"]
+_r_one_pf = _r_pf_cost * big_par["np_eval"] * _n_big
+r_big_s = (
+    _r_mif_cost * big_par["np_fitr"] * big_par["nfitr"] * _n_big
+    + math.ceil(big_par["nreps_fitr"] * big_par["nreps_eval"] / _R_CORES) * _r_one_pf
+    + math.ceil(big_par["nreps_eval"] / _R_CORES) * _r_one_pf
+)
+r_big_months = r_big_s / (30.44 * 86400)
+big_saved_h = (big_s["xla"]["total"] - big_s["cute"]["total"]) / 3600
+assert big_saved_h > 0, big_saved_h
+
+
+def fmt_dur(sec):
+    """Hours above 90 minutes, else minutes."""
+    return f"{sec / 3600:.2f} hours" if sec >= 5400 else f"{sec / 60:.2f} minutes"
+```
+
 ::: {.callout-note}
-This run used `pypomp` 1.0.8 and the default XLA backend. 
-We later reran the same search with `pypomp` 1.4.0 and its CuTe backend with the Philox random number generator, set with `set_backend("cute", rng="philox")`, in the [quant](https://github.com/pypomp/quant) test `tests/panel_measles/big_timing`. 
+This run used `pypomp` `{python} big_versions["xla"]` and the default XLA backend. 
+We later reran the same search with `pypomp` `{python} big_versions["cute"]` and its CuTe backend with the Philox random number generator, set with `set_backend("cute", rng="philox")`, in the [quant](https://github.com/pypomp/quant) test `tests/panel_measles/big_timing`. 
 The table below gives the times of both runs. 
 The results in the next section come from the original run, because the rerun saved only its final estimates. 
 We keep the original run's traces because their purpose is to show what the traces of such a search look like. 
@@ -562,16 +692,31 @@ The exact numbers would differ in a rerun with a different `pypomp` version, ran
 
 The recorded execution times on one GPU are as follows, for the original run on the XLA backend and the rerun on the CuTe backend:
 
-| Stage | Algorithm | Config Details | XLA (`pypomp` 1.0.8) | CuTe (`pypomp` 1.4.0) | Speedup |
-|---|---|---|---|---|---|
-| **Estimation** | MPIF | $J=10000, M=200, 36 \text{ chains}$ | $35.52 \text{ hours}$ | $14.56 \text{ hours}$ | $2.4\times$ |
-| **Initial Eval** | PFilter | $J=5000, 36 \text{ replicates, } 36 \text{ chains}$ | $2.48 \text{ hours}$ | $50.19 \text{ minutes}$ | $3.0\times$ |
-| **Post-Pruning Eval** | PFilter | $J=5000, 36 \text{ replicates, } 1 \text{ chain (pruned)}$ | $5.64 \text{ minutes}$ | $2.73 \text{ minutes}$ | $2.1\times$ |
-| **Total** | | | **$38.09 \text{ hours}$** | **$15.45 \text{ hours}$** | $2.5\times$ |
+```{python}
+#| label: big-timing-table
+#| echo: false
+#| output: asis
+_rows = [
+    ("**Estimation**", "MPIF", f"$J={big_par['np_fitr']}, M={big_par['nfitr']}, {big_par['nreps_fitr']} \\text{{ chains}}$", "mif"),
+    ("**Initial Eval**", "PFilter", f"$J={big_par['np_eval']}, {big_par['nreps_eval']} \\text{{ replicates, }} {big_par['nreps_fitr']} \\text{{ chains}}$", "pfilter_eval1"),
+    ("**Post-Pruning Eval**", "PFilter", f"$J={big_par['np_eval']}, {big_par['nreps_eval']} \\text{{ replicates, }} 1 \\text{{ chain (pruned)}}$", "pfilter_final"),
+    ("**Total**", "", "", "total"),
+]
+print(
+    f"| Stage | Algorithm | Config Details | XLA (`pypomp` {big_versions['xla']}) "
+    f"| CuTe (`pypomp` {big_versions['cute']}) | Speedup |"
+)
+print("|---|---|---|---|---|---|")
+for _stage, _alg, _cfg, _k in _rows:
+    _x, _c = fmt_dur(big_s["xla"][_k]), fmt_dur(big_s["cute"][_k])
+    if _k == "total":
+        _x, _c = f"**{_x}**", f"**{_c}**"
+    print(f"| {_stage} | {_alg} | {_cfg} | {_x} | {_c} | {big_s['xla'][_k] / big_s['cute'][_k]:.1f}$\\times$ |")
+```
 
-At this scale, the CuTe backend saves almost 23 hours of GPU time.
-This computation would have taken about 4.8 months in the R package `panelPomp` on a 36-core CPU node!
-By using a capable GPU, we completed the same computation about 92 times faster with the XLA backend and about 226 times faster with the CuTe backend.
+At this scale, the CuTe backend saves about `{python} f"{big_saved_h:.0f}"` hours of GPU time.
+We estimate this computation would have taken about `{python} f"{r_big_months:.1f}"` months in the R package `panelPomp` on a 36-core CPU node, scaling its measured cost on a 4-town panel linearly to all 1,422 units.
+By using a capable GPU, we completed the same computation about `{python} f"{r_big_s / big_s['xla']['total']:.0f}"` times faster with the XLA backend and about `{python} f"{r_big_s / big_s['cute']['total']:.0f}"` times faster with the CuTe backend.
 We could complete it even faster by splitting the replications across additional GPUs. 
 
 ## 6. Exploring the Level 4 Results
