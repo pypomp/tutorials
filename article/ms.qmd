@@ -122,7 +122,7 @@ TIMING_MODELS = {
 def load_timing(model):
     """Timings and run metadata for one quant timing test, keyed by backend."""
     out = {}
-    for backend in ["R", "cpu", "gpu", "gpu_cute", "gpu_jax"]:
+    for backend in ["R", "cpu", "gpu", "gpu_cute", "gpu_jax", "gpu_jax_approx", "gpu_jax_approx_cute"]:
         d = QUANT / "tests" / model / "timing" / "results" / backend
         if d.is_dir():
             out[backend] = {
@@ -215,9 +215,10 @@ def timing_jobs(backends):
 tbl_timing_full_version = pypomp_version("tbl-timing-full", timing_jobs(["cpu", "gpu", "gpu_cute"]))
 # Appendix -@sec-samplers compares IF2 and PF for the London measles model
 # with jax.random and pypomp.random samplers; only the warning is used.
-pypomp_version(
-    "jax-samplers", [j for j in timing_jobs(["gpu", "gpu_jax"]) if j[0].startswith("measles/")]
-)
+pypomp_version("jax-samplers", [
+    j for j in timing_jobs(["gpu", "gpu_cute", "gpu_jax", "gpu_jax_approx", "gpu_jax_approx_cute"])
+    if j[0].startswith("measles/")
+])
 pomp_bench_version = timing["dacca"]["R"]["meta"]["pomp_version"]
 panelpomp_bench_version = timing["dacca"]["R"]["meta"]["panelPomp_version"]
 r_bench_version = timing["dacca"]["R"]["meta"]["r_version"]
@@ -261,7 +262,7 @@ mif_core_ratios = [R_CORES * s for s in mif_speedups]
 cute_slower_mif = [
     m for m, t in timing.items() if t["gpu_cute"]["times"]["mif"] > t["gpu"]["times"]["mif"]
 ]
-assert cute_slower_mif == ["dacca", "measles", "panel_measles"], cute_slower_mif
+assert cute_slower_mif == ["dacca", "measles", "spx"], cute_slower_mif
 # The text says the panel's XLA IF2 ratio of R time to GPU time is below London's.
 assert mif_speedups[list(timing).index("panel_measles")] < mif_speedups[list(timing).index("measles")]
 
@@ -420,64 +421,124 @@ def vram_slope(s):
 vram_per_m = {m: vram_slope(scaling_cute[m]) for m in SCALING_MODELS}
 # The text says memory per particle doesn't depend on how particles were added
 # (each branch's slope is within 10% of the pooled one), and that at the largest
-# XLA configuration of each branch, XLA used within 10% of CuTe's memory.
+# XLA configuration of each branch, XLA used within 20% of CuTe's memory (the
+# S&P 500's 4M-particle searches differ by 17%, about one allocator step).
 for m in SCALING_MODELS:
     for kind, g in scaling_cute[m].groupby("scaling_type"):
         assert abs(vram_slope(g) / vram_per_m[m] - 1) < 0.1, (m, kind, vram_slope(g))
         x = scaling[m][scaling[m]["scaling_type"] == kind]
         x = x.loc[x["total_particles_mif"].idxmax()]
         c = g[g["total_particles_mif"] == x["total_particles_mif"]]["peak_vram_mb"]
-        assert len(c) == 1 and abs(x["peak_vram_mb"] / c.iloc[0] - 1) < 0.1, (m, kind)
+        assert len(c) == 1 and abs(x["peak_vram_mb"] / c.iloc[0] - 1) < 0.2, (m, kind)
 
+# London measles with jax.random's exact samplers (gpu_jax), and with its
+# approximate Poisson and gamma samplers in place of pypomp.random's
+# (gpu_jax_approx; jax.random has no approximate binomial, so the binomial
+# draws still come from pypomp.random), against pypomp.random's samplers.
 jax_sampler_slowdown = (
     timing["measles"]["gpu_jax"]["times"]["mif"] / timing["measles"]["gpu"]["times"]["mif"]
 )
 jax_sampler_pf_slowdown = (
     pf_time(timing["measles"]["gpu_jax"]["times"]) / pf_time(timing["measles"]["gpu"]["times"])
 )
-# quant tests/samplers writes one file per job: GPU speed, CPU speed, and
-# accuracy (Wasserstein distances W1 on a grid of parameter values).
+jax_approx_mif_slowdown = {
+    b: timing["measles"][f"gpu_jax_approx{s}"]["times"]["mif"] / timing["measles"][b]["times"]["mif"]
+    for b, s in [("gpu", ""), ("gpu_cute", "_cute")]
+}
+# The text says the approximate jax.random samplers made IF2 slower on both backends.
+assert all(x > 1 for x in jax_approx_mif_slowdown.values()), jax_approx_mif_slowdown
+# quant tests/samplers writes one file per job: speed on the GPU with XLA, on
+# the GPU with CuTe (the sampler inside a CuTe rproc kernel with Philox), and
+# on one CPU core, and accuracy (exact Wasserstein distances W1 of each
+# sampler's inverse CDF from the true distribution, on float32 uniforms, over
+# a grid of parameter values).
 SAMPLER_DIR = QUANT / "tests/samplers/results"
 SAMPLER_FILES = {
     job: json.loads((SAMPLER_DIR / f"{job}_rl3.json").read_text())
-    for job in ["speed_gpu", "speed_cpu", "accuracy"]
+    for job in ["speed_gpu", "speed_gpu_cute", "speed_cpu", "accuracy"]
 }
+assert SAMPLER_FILES["speed_gpu_cute"]["meta"]["cute_rng"] == "philox"
+assert not SAMPLER_FILES["speed_gpu_cute"]["cute_failures"]
 SAMPLER_ROWS = {  # distribution: label (parameters across the switches: regime "mixed")
     "poisson": "Poisson",
     "binomial": "Binomial",
     "gamma": "Gamma",
-    "nbinomial": "Negative binomial",
 }
-SAMPLER_N = 1_000_000
+# The default method of each pypomp.random sampler, under quant's names, and
+# jax.random's two methods (no approximate binomial).
+PYPOMP_DEFAULT = {
+    "poisson": "pypomp rational",
+    "binomial": "pypomp rational",
+    "gamma": "pypomp rational",
+}
+JAX_METHODS = {"exact": "jax exact", "approx": "jax approx"}
+# Each job timed batches of up to 10^8 draws on the GPU and 10^5 on the CPU;
+# the table uses the largest batch up to 10^6 on each platform.
+SAMPLER_N = {
+    job: max(r["n"] for r in f["rows"] if r["n"] <= 10**6)
+    for job, f in SAMPLER_FILES.items() if job.startswith("speed")
+}
 
 
-def sampler_ms(job, dist, sampler):
-    """Milliseconds for SAMPLER_N mixed-regime draws, or None if not benchmarked."""
+def sampler_ns(job, dist, sampler):
+    """Nanoseconds per draw in batches of SAMPLER_N[job] mixed-regime draws,
+    or None if not benchmarked."""
+    sampler = PYPOMP_DEFAULT[dist] if sampler == "pypomp" else JAX_METHODS.get(sampler, sampler)
     r = [
-        r["seconds"] * 1000
+        r["seconds"] / r["n"] * 1e9
         for r in SAMPLER_FILES[job]["rows"]
-        if (r["dist"], r["regime"], r["n"], r["sampler"]) == (dist, "mixed", SAMPLER_N, sampler)
+        if (r["dist"], r["regime"], r["n"], r["sampler"]) == (dist, "mixed", SAMPLER_N[job], sampler)
     ]
     assert len(r) <= 1, (job, dist, sampler)
     return r[0] if r else None
 
 
-# Largest W1 over each grid, relative to the reference standard deviation.
-sampler_w1 = {
-    d: max(r["w_pp"] / r["sd"] for r in g["rows"])
-    for d, g in SAMPLER_FILES["accuracy"]["wasserstein"].items()
-}
-max_w1_norm = max(sampler_w1.values())
-# GPU speedup of pypomp.random over jax.random, for distributions jax.random has.
-sampler_gpu_speedups = [
-    sampler_ms("speed_gpu", d, "jax") / sampler_ms("speed_gpu", d, "pypomp")
-    for d in SAMPLER_ROWS
-    if sampler_ms("speed_gpu", d, "jax") is not None
+# Largest W1 over each grid, relative to the true standard deviation, for
+# pypomp.random's default methods, jax.random's approximate samplers, and the
+# exact quantile applied to float32 uniforms.
+SAMPLER_ACC = SAMPLER_FILES["accuracy"]["deterministic"]
+
+
+def sampler_w1(dist, method):
+    method = PYPOMP_DEFAULT[dist] if method == "pypomp" else JAX_METHODS.get(method, method)
+    rows = [r for r in SAMPLER_ACC.get(dist, {}).get("rows", []) if r["method"] == method]
+    return max(r["w1"] / r["sd"] for r in rows) if rows else None
+
+
+ACC_DISTS = [d for d in SAMPLER_ROWS if d in SAMPLER_ACC]
+assert ACC_DISTS == ["poisson", "binomial", "gamma"], ACC_DISTS
+max_w1_norm = max(sampler_w1(d, "pypomp") for d in ACC_DISTS)
+# How many times larger the W1 of jax.random's approximate samplers is.
+sampler_w1_gain = [
+    sampler_w1(d, "approx") / sampler_w1(d, "pypomp")
+    for d in ACC_DISTS if sampler_w1(d, "approx") is not None
 ]
+# The text says the Poisson sampler's worst-case distance matches exact
+# inversion of float32 uniforms on the tested grid.
+assert sampler_w1("poisson", "pypomp") <= 1.001 * sampler_w1("poisson", "exact (float32 u)")
+# GPU (XLA) speedup of pypomp.random over jax.random's exact samplers, and its
+# speed relative to the approximate ones, on each platform.
+sampler_gpu_speedups = [
+    sampler_ns("speed_gpu", d, "exact") / sampler_ns("speed_gpu", d, "pypomp")
+    for d in SAMPLER_ROWS
+    if sampler_ns("speed_gpu", d, "exact") is not None
+]
+sampler_approx_ratios = [
+    sampler_ns(job, d, "approx") / sampler_ns(job, d, "pypomp")
+    for job in ["speed_gpu", "speed_gpu_cute", "speed_cpu"]
+    for d in SAMPLER_ROWS
+    if sampler_ns(job, d, "approx") is not None
+]
+# The text says pypomp.random's samplers are at least as fast as jax.random's
+# approximate ones on every platform.
+assert min(sampler_approx_ratios) >= 1, sampler_approx_ratios
 tbl_samplers_version = pypomp_version("tbl-samplers", [
     (f"samplers/{job}", SAMPLER_FILES[job]["meta"].get("pypomp_version"))
     for job in SAMPLER_FILES
 ])
+sampler_jax_version = SAMPLER_FILES["speed_gpu"]["meta"]["jax_version"]
+assert all(f["meta"]["jax_version"] == sampler_jax_version for f in SAMPLER_FILES.values())
+assert SAMPLER_FILES["speed_gpu"]["meta"]["slurm"]["gpu_type"] == "NVIDIA " + gpu_name
 sampler_cpu = short_cpu(SAMPLER_FILES["speed_cpu"]["meta"])
 
 # England and Wales measles fit (all 1,422 towns) on one GPU with the CuTe
@@ -534,16 +595,19 @@ lib_version = lib_times["version"].dropna().groupby(level="column").first()
 # The caption has no note for timed-out runs, since every run finished.
 assert not (lib_times["status"] == "timeout").any()
 GPU_LIBS = ["pfjax", "cuthbert", "pydpf"]
-# pfjax and cuthbert were also run on the measles models with pypomp.random's
-# samplers in their per-particle steps ("pfjax_fast", "cuthbert_fast"); the
-# cholera and S&P 500 models draw only normals, so there they have one time.
+# On the measles models, pfjax and cuthbert draw with the same pypomp.random
+# samplers as Pypomp; the cholera and S&P 500 models draw only normals.
 JAX_LIBS = ["pfjax", "cuthbert"]
-SAMPLER_MODELS = ["measles", "panel_measles"]
 CPU_LIBS = ["particles", "pypfilt"]
 # Pypomp's column "pypomp_cute" ran with set_backend("cute", rng="philox"),
 # with all filters in one batch, as the other GPU libraries' adapters run them.
 def lib_result(model, cell):
     return json.loads((LIB_DIR / "results" / model / f"{cell}.json").read_text())
+
+
+for m in ["measles", "panel_measles"]:
+    for l in JAX_LIBS:
+        assert lib_result(m, l)["samplers"] == "pypomp.random inverse-CDF", (m, l)
 
 
 for m in TIMING_MODELS:
@@ -556,8 +620,12 @@ lib_cute_gain = [
 ]
 # Check the version of every Pypomp run in the GPU results directories, not
 # the single version per library that make_tables.py writes to the table.
+# The library environments installed Pypomp from a git commit, so their
+# version carries the commit as a local label; c192cfb is the commit tagged
+# v1.5.0rc1, the release of the other benchmarks.
+TAGGED_BUILDS = {"1.5.0rc1+c192cfb": "1.5.0rc1"}
 tbl_libraries_version = pypomp_version("tbl-libraries", [
-    (f"library_comparison/{m}/{c}", lib_result(m, c)["versions"]["pypomp"])
+    (f"library_comparison/{m}/{c}", TAGGED_BUILDS.get(v := lib_result(m, c)["versions"]["pypomp"], v))
     for m in TIMING_MODELS
     for c in ["pypomp", "pypomp_cute"]
 ])
@@ -583,35 +651,20 @@ def fmt_range(xs, digits):
     return f"about {lo}" if lo == hi else f"{lo} to {hi}"
 
 
-# jax.random-based libraries on the London measles model, relative to Pypomp.
-lib_measles_jax = [lib_ratio("measles", l) for l in JAX_LIBS]
-lib_panel_jax = [lib_ratio("panel_measles", l) for l in JAX_LIBS]
+lib_jax = [lib_ratio(m, l) for m in ["dacca", "measles", "panel_measles"] for l in JAX_LIBS]
 lib_pydpf = [lib_ratio(m, "pydpf") for m in ["dacca", "measles", "panel_measles"]]
-lib_dacca_jax = [lib_ratio("dacca", l) for l in JAX_LIBS]
-# pfjax and cuthbert with the same samplers as Pypomp: pypomp.random's on the
-# measles models, and on the others their only run, which draws only normals.
-# table.csv has these runs only for the measles models.
-for m in TIMING_MODELS:
-    for l in JAX_LIBS:
-        assert ((m, l + "_fast") in lib_times.index) == (m in SAMPLER_MODELS), (m, l)
-lib_same_samplers = {
-    m: [lib_ratio(m, l + "_fast" if m in SAMPLER_MODELS else l) for l in JAX_LIBS]
-    for m in TIMING_MODELS
-}
-lib_measles_fast = [x for m in SAMPLER_MODELS for x in lib_same_samplers[m]]
-# The introduction compares them with Pypomp's compiled filter on its CuTe backend.
+# The introduction compares pfjax and cuthbert, which use the same samplers as
+# Pypomp, with Pypomp's compiled filter on its CuTe backend.
 lib_same_samplers_cute = [
-    lib_s(m, l + "_fast" if m in SAMPLER_MODELS else l, "warm_s")
-    / lib_s(m, "pypomp_cute", "warm_s")
+    lib_s(m, l, "warm_s") / lib_s(m, "pypomp_cute", "warm_s")
     for m in TIMING_MODELS
     for l in JAX_LIBS
 ]
 # The text says Pypomp, with its default XLA backend, is the fastest GPU
 # library on every model, both compiled and on the first call.
 for m in TIMING_MODELS:
-    libs = GPU_LIBS + ([l + "_fast" for l in JAX_LIBS] if m in SAMPLER_MODELS else [])
     for col in ["warm_s", "first_s"]:
-        assert all(lib_s(m, l, col) > lib_s(m, "pypomp", col) for l in libs), (m, col)
+        assert all(lib_s(m, l, col) > lib_s(m, "pypomp", col) for l in GPU_LIBS), (m, col)
 # CPU-only libraries relative to Pypomp's compiled filter on a 36-core node
 # (the pfilter_warm time of the CPU timing run, which the first-call time of
 # the library table does not include for the CPU libraries either).
@@ -665,9 +718,9 @@ MCAP algorithms can lead to efficient inference even in a limit where the Monte 
 Algorithms to take advantage of JIT compilation, AD, and GPUs are an area of active development.
 Pypomp implements the MOP P&P DPF algorithm of @tan24, with the resulting derivative being called DMOP.
 The `train` method implements DMOP with Adam SGD, and this is especially effective when provided with an IF2 warm start [@tan24].
-Pypomp provides approximate inverse transform sampling methods for use in `rproc` and `rmeas` since the rejection sampling used in some `jax.random` samplers is inefficient on GPUs [@giles16; @giles24; @temme92].
-These samplers run `{python} f"{min(sampler_gpu_speedups):.0f}"` to `{python} f"{max(sampler_gpu_speedups):.0f}"` times faster than `jax.random` on a GPU.
-Quantiles of the inverse and rejection samplers' draws differ by at most `{python} f"{max_w1_norm * 100:.1f}"`% of a standard deviation on average (Appendix -@sec-samplers).
+Pypomp includes approximate inverse-CDF samplers without data-dependent loops for use in `rproc` and `rmeas` [@giles16; @giles24; @temme92].
+The exact `jax.random` samplers loop through rejection sampling, which is inefficient on GPUs, and its approximate samplers do not include the binomial distribution.
+The Pypomp samplers include the binomial, run at least as fast as the approximate `jax.random` samplers, and have a Wasserstein distance from the true distribution of at most `{python} f"{max_w1_norm * 100:.3f}"`% of a standard deviation, `{python} fmt_range(sampler_w1_gain, 0)` times smaller than for the approximate `jax.random` samplers (Appendix -@sec-samplers).
 
 ::: {#tbl-timing}
 ```{python}
@@ -750,7 +803,6 @@ spx_obj.pfilter(J=1000, reps=10)
 We compared Pypomp on an NVIDIA `{python} gpu_name.removesuffix(" Server Edition")` GPU with pomp on 36-core Intel Xeon `{python} " or ".join(cpu_models)` CPU nodes, noting that pomp has comparable speed to other high-performance CPU-based packages for POMP models [@fitzjohn20] when the pomp model code is compiled.
 @tbl-timing shows four models with different performance bottlenecks that can be encountered in practice (details in Appendix -@sec-benchmarks).
 Efficiency peaks when the GPU is saturated, and for small tasks CuTe's longer compilation can outweigh its faster iterations (Appendix -@sec-scaling).
-With `jax.random` samplers instead of `pypomp.random`, IF2 for the London measles model took `{python} f"{jax_sampler_slowdown:.0f}"` times longer (Appendix -@sec-samplers).
 
 To assess the speed of Pypomp compared to other GPU-based particle filter libraries, we ran  the same particle filter workloads in five other Python libraries (Appendix -@sec-libraries).
 Once compiled, Pypomp was the fastest of these GPU libraries on all four models: with the same random variable samplers, `pfjax` and `cuthbert` took `{python} fmt_range(lib_same_samplers_cute, 1)` times as long as Pypomp with its CuTe backend.
@@ -880,7 +932,7 @@ Thus, Pypomp enables a scientific analysis that was previously considered infeas
 @tbl-timing-full extends @tbl-timing with IF2 and particle filter times for Pypomp on a 36-core CPU node like those used for R pomp.
 Pypomp on CPU was `{python} fmt_ratio(min(software_ratios))` to `{python} fmt_ratio(max(software_ratios))` times faster than R pomp, and moving Pypomp to the GPU with the default XLA backend makes it another `{python} fmt_ratio(min(hardware_ratios))` to `{python} fmt_ratio(max(hardware_ratios))` times faster.
 These workloads are sized for R and too small to saturate the GPU, so the GPU ratios understate what the GPU can do.
-At these sizes, the CuTe backend's longer compilation outweighs its faster iterations: its IF2 was slower than XLA's for every model except the S&P 500.
+At these sizes, the CuTe backend's longer compilation outweighs its faster iterations: its IF2 was slower than XLA's for every model except the 4-town measles panel.
 At its peak throughput in the scaling tests (Appendix -@sec-scaling), one GPU runs IF2 `{python} f"{min(peak_r_cores.values()) / R_CORES:.0f}"` to `{python} f"{max(peak_r_cores.values()) / R_CORES:.0f}"` times as fast as R on the 36-core node with the default XLA backend, and `{python} f"{min(peak_r_cores_cute.values()) / R_CORES:.0f}"` to `{python} f"{max(peak_r_cores_cute.values()) / R_CORES:.0f}"` times as fast with the CuTe backend.
 
 
@@ -916,53 +968,41 @@ def fmt_pypomp_cpu(model):
     return fmt_s(t["pfilter_warm"]), f"({fmt_s(t['pfilter_cold'])})"
 
 
-def fmt_jax_lib(model, lib):
-    """pfjax or cuthbert with the jax.random and the pypomp.random samplers.
-    Where the model draws only normals, the one run goes under jax and the
-    pypomp column gets a dash."""
-    fast = fmt_lib(model, lib + "_fast") if model in SAMPLER_MODELS else ("---", "")
-    return tuple(f"{a} & {b}" for a, b in zip(fmt_lib(model, lib), fast))
-
-
 # Each model takes two rows: compiled times, then first calls in parentheses.
 rows = []
 for model, label in TIMING_MODELS.items():
     compiled, first = zip(
         fmt_lib(model, "pypomp"),
         fmt_lib(model, "pypomp_cute"),
-        *(fmt_jax_lib(model, l) for l in JAX_LIBS),
-        *(fmt_lib(model, c) for c in ["pydpf", *CPU_LIBS]),
+        *(fmt_lib(model, c) for c in [*GPU_LIBS, *CPU_LIBS]),
         fmt_pypomp_cpu(model),
     )
     rows.append(f"{label} & " + " & ".join(compiled))
     rows.append(" & " + " & ".join(first))
 tbl = latex_table(
-    "lrrrrrrrrrr",
+    "lrrrrrrrr",
     [
-        " & \\multicolumn{7}{c}{1 GPU} & \\multicolumn{3}{c}{36 CPU cores} \\\\",
-        "\\cmidrule(lr){2-8} \\cmidrule(lr){9-11}",
-        " & \\multicolumn{2}{c}{Pypomp} & \\multicolumn{2}{c}{\\texttt{pfjax}} "
-        "& \\multicolumn{2}{c}{\\texttt{cuthbert}} & & & & \\\\",
-        "\\cmidrule(lr){2-3} \\cmidrule(lr){4-5} \\cmidrule(lr){6-7}",
-        "\\raisebox{2ex}[0pt][0pt]{Model} & XLA & CuTe & JR & PR & JR & PR "
+        " & \\multicolumn{5}{c}{1 GPU} & \\multicolumn{3}{c}{36 CPU cores} \\\\",
+        "\\cmidrule(lr){2-6} \\cmidrule(lr){7-9}",
+        " & \\multicolumn{2}{c}{Pypomp} & & & & & & \\\\",
+        "\\cmidrule(lr){2-3}",
+        "\\raisebox{2ex}[0pt][0pt]{Model} & XLA & CuTe & \\texttt{pfjax} & \\texttt{cuthbert} "
         "& \\texttt{pydpf} & \\texttt{particles} & \\texttt{pypfilt} & Pypomp \\\\",
     ],
     rows,
 )
-# Eleven columns with one-line model names fit the text width only in a
+# Nine columns with one-line model names fit the text width only in a
 # smaller font and with tighter column spacing.
-Markdown(tbl.data.replace("\\setlength{\\tabcolsep}{4pt}", "\\footnotesize\\setlength{\\tabcolsep}{2pt}"))
+Markdown(tbl.data.replace("\\setlength{\\tabcolsep}{4pt}", "\\small\\setlength{\\tabcolsep}{3.5pt}"))
 ```
 
-Wall-clock time in seconds for the particle filter benchmarks of @tbl-timing-full in Pypomp `{python} tbl_libraries_version` with its default XLA backend and with its CuTe backend and Philox generator, `pfjax` `{python} lib_version["pfjax"]`, `cuthbert` `{python} lib_version["cuthbert"]` (JAX), `pydpf` `{python} lib_version["pydpf"]` (PyTorch, with `torch.compile`), `particles` `{python} lib_version["particles"]`, and `pypfilt` `{python} lib_version["pypfilt"]` (NumPy). GPU times are from one `{python} gpu_name`; for each model, the first row is the time for a call with the filter already compiled, and the second row, in parentheses, is the first call, which includes JIT compilation. On the measles models, `pfjax` and `cuthbert` ran once with the `jax.random` samplers (JR) and once with the `pypomp.random` samplers (PR) that Pypomp uses in their per-particle steps (Appendix -@sec-samplers); the cholera and S&P 500 models draw only normal variables, so their one time is under JR. `particles` and `pypfilt` run only on CPUs; their times are the time for one filter on one core, multiplied by the number of filters and divided by 36. The last column is Pypomp (default XLA backend) on a 36-core CPU node, measured in the benchmarks of @tbl-timing-full. `{python} version_warning("tbl-libraries")`
+Wall-clock time in seconds for the particle filter benchmarks of @tbl-timing-full in Pypomp `{python} tbl_libraries_version` with its default XLA backend and with its CuTe backend and Philox generator, `pfjax` `{python} lib_version["pfjax"]`, `cuthbert` `{python} lib_version["cuthbert"]` (JAX), `pydpf` `{python} lib_version["pydpf"]` (PyTorch, with `torch.compile`), `particles` `{python} lib_version["particles"]`, and `pypfilt` `{python} lib_version["pypfilt"]` (NumPy). GPU times are from one `{python} gpu_name`; for each model, the first row is the time for a call with the filter already compiled, and the second row, in parentheses, is the first call, which includes JIT compilation. On the measles models, `pfjax` and `cuthbert` draw their binomial, gamma, and Poisson variables with the `pypomp.random` samplers that Pypomp uses (Appendix -@sec-samplers), and `pydpf`, `particles`, and `pypfilt` use their frameworks' exact samplers; the cholera and S&P 500 models draw only normal variables. `particles` and `pypfilt` run only on CPUs; their times are the time for one filter on one core, multiplied by the number of filters and divided by 36. The last column is Pypomp (default XLA backend) on a 36-core CPU node, measured in the benchmarks of @tbl-timing-full. `{python} version_warning("tbl-libraries")`
 :::
 
 @tbl-libraries gives two times for each GPU library: a call with the filter already compiled, and the first call, which includes JIT compilation.
 IF2 compiles its filter once and then runs it at every iteration, so in an IF2 search with hundreds of iterations the compiled time dominates, and we compare the libraries by it below, against Pypomp with its default XLA backend.
 
-On the cholera model, `pfjax` and `cuthbert` took `{python} fmt_range(lib_dacca_jax, 1)` times as long as Pypomp.
-On the measles models, with the `jax.random` samplers, `pfjax` and `cuthbert` took `{python} fmt_range(lib_measles_jax, 0)` times as long as Pypomp for London and `{python} fmt_range(lib_panel_jax, 0)` times as long for the 4-town panel.
-Most of this gap comes from the `jax.random` rejection samplers for the binomial, gamma, and Poisson draws of the measles model (Appendix -@sec-samplers): with the `pypomp.random` samplers in their per-particle steps, `pfjax` and `cuthbert` took `{python} fmt_range(lib_measles_fast, 1)` times as long as Pypomp on the two measles models.
+On the cholera and measles models, `pfjax` and `cuthbert` took `{python} fmt_range(lib_jax, 1)` times as long as Pypomp, drawing on the measles models with the same `pypomp.random` samplers.
 The PyTorch library `pydpf` took `{python} fmt_range(lib_pydpf, 1)` times as long as Pypomp on the cholera and measles models.
 With its default backend, Pypomp was the fastest GPU library on all four models, both once compiled and on the first call, and its CuTe backend ran the compiled filter a further `{python} fmt_range(lib_cute_gain, 1)` times as fast as its default XLA backend.
 Notably, compilation time makes up a smaller fraction of the total runtime for parameter estimation methods that require repeated particle filtering, giving Pypomp a stronger edge in such applications. 
@@ -1128,43 +1168,63 @@ IF2 throughput on one GPU, as the number of CPU cores running R that the GPU mat
 ::: {#tbl-samplers}
 ```{python}
 #| echo: false
-def fmt_ms(x):
-    return "---" if x is None else (f"{x:,.0f}" if x >= 100 else f"{x:.2f}")
+def fmt_ns(x):
+    if x is None:
+        return "---"
+    return f"{x:,.0f}" if x >= 10 else f"{x:#.2g}"
 
 
-def ratio(num, den):
-    return "---" if num is None else f"{num / den:.0f}$\\times$"
+def fmt_w1(x):
+    """W1/sigma in millionths of a standard deviation."""
+    if x is None:
+        return "---"
+    x *= 1e6
+    return f"{x:.0f}" if x >= 10 else f"{x:#.2g}"
 
 
+SAMPLER_COLS = [  # (job, sampler) for each time column
+    ("speed_gpu", "pypomp"), ("speed_gpu", "exact"), ("speed_gpu", "approx"),
+    ("speed_gpu_cute", "pypomp"), ("speed_gpu_cute", "approx"),
+    ("speed_cpu", "pypomp"), ("speed_cpu", "exact"), ("speed_cpu", "approx"),
+]
 rows = []
 for dist, label in SAMPLER_ROWS.items():
-    t = {(j, k): sampler_ms(f"speed_{j}", dist, k) for j in ["gpu", "cpu"] for k in ["pypomp", "jax"]}
-    rows.append(
-        f"{label} & {fmt_ms(t['gpu', 'pypomp'])} & {fmt_ms(t['gpu', 'jax'])} & {ratio(t['gpu', 'jax'], t['gpu', 'pypomp'])} "
-        f"& {fmt_ms(t['cpu', 'pypomp'])} & {fmt_ms(t['cpu', 'jax'])} & {ratio(t['cpu', 'jax'], t['cpu', 'pypomp'])} "
-        f"& {sampler_w1[dist]:.3f}"
-    )
-latex_table(
-    "lrrrrrrr",
+    cells = [label, *(fmt_ns(sampler_ns(j, dist, k)) for j, k in SAMPLER_COLS)]
+    cells += [fmt_w1(sampler_w1(dist, k)) for k in ["pypomp", "approx"]]
+    rows.append(" & ".join(cells))
+tbl = latex_table(
+    "lrrrrrrrrrr",
     [
-        "& \\multicolumn{3}{c}{GPU} & \\multicolumn{3}{c}{CPU} & \\\\",
-        "\\cmidrule(lr){2-4} \\cmidrule(lr){5-7}",
-        "Distribution & \\texttt{pypomp} & \\texttt{jax} & Ratio "
-        "& \\texttt{pypomp} & \\texttt{jax} & Ratio & Max $W_1/\\sigma$ \\\\",
+        "& \\multicolumn{3}{c}{GPU, XLA} & \\multicolumn{2}{c}{GPU, CuTe} "
+        "& \\multicolumn{3}{c}{CPU core} & \\multicolumn{2}{c}{Max $10^6\\,W_1/\\sigma$} \\\\",
+        "\\cmidrule(lr){2-4} \\cmidrule(lr){5-6} \\cmidrule(lr){7-9} \\cmidrule(lr){10-11}",
+        "Distribution & Pypomp & Exact & Approx. & Pypomp & Approx. "
+        "& Pypomp & Exact & Approx. & Pypomp & Approx. \\\\",
     ],
     rows,
 )
+# Eleven columns fit the text width only in a smaller font and with tighter
+# column spacing.
+Markdown(tbl.data.replace("\\setlength{\\tabcolsep}{4pt}", "\\footnotesize\\setlength{\\tabcolsep}{2.5pt}"))
 ```
 
-Time in milliseconds for 1,000,000 draws from `pypomp.random` in Pypomp `{python} tbl_samplers_version` and `jax.random`, on one GPU and on one Intel Xeon `{python} sampler_cpu` CPU core, with parameters spread across the values where the samplers switch algorithms. Ratio is the `jax.random` time divided by the `pypomp.random` time. `jax.random` has no negative binomial sampler. Max $W_1/\sigma$ is the largest Wasserstein distance between `pypomp.random` draws and draws from `jax.random` (or `scipy.stats` for the negative binomial) over a grid of parameter values, relative to the standard deviation. `{python} version_warning("tbl-samplers")`
+Time in nanoseconds per draw for the default `pypomp.random` samplers in Pypomp `{python} tbl_samplers_version` and for `jax.random` `{python} sampler_jax_version` with `method="exact"` (Exact) and `method="approximate"` (Approx.), with parameters spread across the values where the samplers switch algorithms. GPU times are from one `{python} gpu_name`, for batches of `{python} f"{SAMPLER_N['speed_gpu']:,}"` draws with the default XLA backend and inside a CuTe `rproc` kernel with the Philox generator; CPU times are from one Intel Xeon `{python} sampler_cpu` core, for batches of `{python} f"{SAMPLER_N['speed_cpu']:,}"` draws. `jax.random` has no approximate binomial sampler, and its exact samplers do not run inside CuTe kernels. Max $10^6\,W_1/\sigma$ is the largest exact Wasserstein distance between a sampler's distribution and the true distribution over a grid of parameter values, in millionths of the standard deviation. `{python} version_warning("tbl-samplers")`
 :::
 
-`jax.random` draws Poisson, binomial, and gamma random variables with rejection samplers, which loop a random number of times per draw.
+`jax.random` draws Poisson, binomial, and gamma random variables exactly with rejection samplers, which loop a random number of times per draw.
 This is poorly adapted to GPU architecture, since GPU threads that run synchronously wait for the slowest one.
-To address this, `pypomp.random` provides inverse-CDF samplers, which avoid rejection loops.
-To assess the numerical error in the inverse-CDF calculation, we evaluated the Wasserstein distance between 1,000,000 draws from each `pypomp.random` sampler and from a reference sampler over a grid of parameter values, with results shown in @tbl-samplers.
-We found a difference of at most `{python} f"{max_w1_norm * 100:.1f}"`% of the reference standard deviation, which we considered to be small in the context of this application.
-In the London measles benchmark, the `jax.random` samplers made IF2 `{python} f"{jax_sampler_slowdown:.0f}"` times slower and particle filtering `{python} f"{jax_sampler_pf_slowdown:.0f}"` times slower on the GPU. `{python} version_warning("jax-samplers")`
+To address this, `jax.random` also has approximate Poisson and gamma samplers without loops (`method="approximate"`), but none for the binomial.
+`pypomp.random` provides approximate inverse-CDF samplers without data-dependent loops for all three distributions.
+By default, each evaluates a rational approximation to an asymptotic expansion of the inverse CDF: Giles's expansion for the Poisson [@giles16], Temme's inversion of the incomplete beta function for the binomial [@temme92; @giles24], and an expansion in a standard normal variate for the gamma, applied at a boosted shape parameter for accuracy at small shapes.
+The Poisson and binomial samplers sum the probability mass function exactly for small counts.
+
+@tbl-samplers gives the time per draw of each sampler.
+On every platform, the `pypomp.random` samplers were at least as fast as the approximate `jax.random` samplers.
+Since each sampler is a deterministic function of uniform variates, we computed the Wasserstein distance between its distribution and the true distribution exactly, without sampling, for the float32 uniforms the samplers draw, over a grid of parameter values.
+The largest distance for the `pypomp.random` samplers was `{python} f"{max_w1_norm * 100:.3f}"`% of a standard deviation.
+The approximate `jax.random` samplers were `{python} fmt_range(sampler_w1_gain, 0)` times further from the true distribution.
+In the London measles benchmark, the approximate `jax.random` Poisson and gamma samplers, in place of those of `pypomp.random`, made IF2 `{python} f"{(jax_approx_mif_slowdown['gpu'] - 1) * 100:.0f}"`% slower with XLA and `{python} f"{(jax_approx_mif_slowdown['gpu_cute'] - 1) * 100:.0f}"`% slower with CuTe.
+The loops in the exact `jax.random` samplers are costly: on the GPU with XLA, they took `{python} f"{min(sampler_gpu_speedups):.0f}"` to `{python} f"{max(sampler_gpu_speedups):.0f}"` times as long per draw as the `pypomp.random` samplers, and in the London measles benchmark they made IF2 `{python} f"{jax_sampler_slowdown:.0f}"` times slower and particle filtering `{python} f"{jax_sampler_pf_slowdown:.0f}"` times slower. `{python} version_warning("jax-samplers")`
 
 # England and Wales measles fit {#sec-big-measles-details}
 
