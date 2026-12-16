@@ -29,7 +29,7 @@ export QUARTO_PYTHON ?= $(abspath $(VENV_PYTHON))
 quant:
 	git submodule update --init quant
 
-ms.pdf: | quant
+ms.pdf: references.bib jmlr-template.tex custom_commands.tex | quant
 
 %.pdf: %.qmd
 	quarto render "$*.qmd" --to pdf
