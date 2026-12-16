@@ -450,8 +450,9 @@ assert all(x > 1 for x in jax_approx_mif_slowdown.values()), jax_approx_mif_slow
 # quant tests/samplers writes one file per job: speed on the GPU with XLA, on
 # the GPU with CuTe (the sampler inside a CuTe rproc kernel with Philox), and
 # on one CPU core, and accuracy (exact Wasserstein distances W1 of each
-# sampler's inverse CDF from the true distribution, on float32 uniforms, over
-# a grid of parameter values).
+# sampler from the true distribution over a grid of parameter values: the
+# Poisson and binomial samplers run on all 2^23 float32 uniforms, the gamma by
+# quadrature).
 SAMPLER_DIR = QUANT / "tests/samplers/results"
 SAMPLER_FILES = {
     job: json.loads((SAMPLER_DIR / f"{job}_rl3.json").read_text())
@@ -494,8 +495,7 @@ def sampler_ns(job, dist, sampler):
 
 
 # Largest W1 over each grid, relative to the true standard deviation, for
-# pypomp.random's default methods, jax.random's approximate samplers, and the
-# exact quantile applied to float32 uniforms.
+# pypomp.random's default methods and jax.random's approximate samplers.
 SAMPLER_ACC = SAMPLER_FILES["accuracy"]["deterministic"]
 
 
@@ -513,9 +513,20 @@ sampler_w1_gain = [
     sampler_w1(d, "approx") / sampler_w1(d, "pypomp")
     for d in ACC_DISTS if sampler_w1(d, "approx") is not None
 ]
-# The text says the Poisson sampler's worst-case distance matches exact
-# inversion of float32 uniforms on the tested grid.
-assert sampler_w1("poisson", "pypomp") <= 1.001 * sampler_w1("poisson", "exact (float32 u)")
+# quant's checks on the exact Poisson and binomial distributions: its uniform
+# grid matches jax.random.uniform, real draws replay the grid's draws, and no
+# sampler beats the least W1 any sampler on that grid can reach.
+SAMPLER_CHECKS = SAMPLER_ACC["checks"]
+# The text says the discrete samplers ran on all 2^23 float32 uniforms.
+assert SAMPLER_ACC["u_bits"] == 23, SAMPLER_ACC["u_bits"]
+assert SAMPLER_CHECKS["grid"] and SAMPLER_CHECKS["floor_gap"] < 1e-12, SAMPLER_CHECKS["floor_gap"]
+assert not sum(r["mismatches"] for r in SAMPLER_CHECKS["replay"])
+for _d in ["poisson", "binomial"]:
+    _floor = {r["value"]: r["w1"] for r in SAMPLER_ACC[_d]["rows"] if r["method"] == "best on u grid"}
+    assert _floor and all(
+        r["w1"] >= _floor[r["value"]] * (1 - 1e-9)
+        for r in SAMPLER_ACC[_d]["rows"] if r["method"] != "best on u grid"
+    ), _d
 # GPU (XLA) speedup of pypomp.random over jax.random's exact samplers, and its
 # speed relative to the approximate ones, on each platform.
 sampler_gpu_speedups = [
@@ -1220,7 +1231,7 @@ The Poisson and binomial samplers sum the probability mass function exactly for 
 
 @tbl-samplers gives the time per draw of each sampler.
 On every platform, the `pypomp.random` samplers were at least as fast as the approximate `jax.random` samplers.
-Since each sampler is a deterministic function of uniform variates, we computed the Wasserstein distance between its distribution and the true distribution exactly, without sampling, for the float32 uniforms the samplers draw, over a grid of parameter values.
+Since each sampler is a deterministic function of uniform variates, we computed the Wasserstein distance between its distribution and the true distribution exactly, without sampling, over a grid of parameter values: we ran the Poisson and binomial samplers on all $2^{23}$ float32 uniforms that `jax.random.uniform` can return, and integrated over the uniform for the gamma.
 The largest distance for the `pypomp.random` samplers was `{python} f"{max_w1_norm * 100:.3f}"`% of a standard deviation.
 The approximate `jax.random` samplers were `{python} fmt_range(sampler_w1_gain, 0)` times further from the true distribution.
 In the London measles benchmark, the approximate `jax.random` Poisson and gamma samplers, in place of those of `pypomp.random`, made IF2 `{python} f"{(jax_approx_mif_slowdown['gpu'] - 1) * 100:.0f}"`% slower with XLA and `{python} f"{(jax_approx_mif_slowdown['gpu_cute'] - 1) * 100:.0f}"`% slower with CuTe.
