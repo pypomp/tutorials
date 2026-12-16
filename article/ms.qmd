@@ -1226,7 +1226,7 @@ Time in nanoseconds per draw for the default `pypomp.random` samplers in Pypomp 
 This is poorly adapted to GPU architecture, since GPU threads that run synchronously wait for the slowest one.
 To address this, `jax.random` also has approximate Poisson and gamma samplers without loops (`method="approximate"`), but none for the binomial.
 `pypomp.random` provides approximate inverse-CDF samplers without data-dependent loops for all three distributions.
-By default, each evaluates a rational approximation to an asymptotic expansion of the inverse CDF: Giles's expansion for the Poisson [@giles16], Temme's inversion of the incomplete beta function for the binomial [@temme92; @giles24], and an expansion in a standard normal variate for the gamma, applied at a boosted shape parameter for accuracy at small shapes.
+By default, each evaluates a rational approximation to an asymptotic expansion of the inverse CDF: Giles's expansion for the Poisson [@giles16], Temme's inversion of the incomplete beta function for the binomial [@temme_beta92; @giles24], and an expansion in a standard normal variate for the gamma, applied at a boosted shape parameter for accuracy at small shapes.
 The Poisson and binomial samplers sum the probability mass function exactly for small counts.
 
 @tbl-samplers gives the time per draw of each sampler.
