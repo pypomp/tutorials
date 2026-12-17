@@ -166,6 +166,11 @@ quant_sha = subprocess.run(
 # doesn't stop the render: it adds a red note to the caption (version_warning)
 # and prints a warning to the terminal.
 VERSION_WARNINGS = {}
+# Release candidates whose package code is identical to the final release, so
+# the paper names the release; RC_NOTE is the footnote saying so. Pypomp
+# 1.5.0 differs from 1.5.0rc1 only in documentation and version metadata.
+SAME_CODE_RELEASE = {"1.5.0rc1": "1.5.0"}
+RC_SEEN = set()
 
 
 def pypomp_version(item, jobs):
@@ -177,6 +182,9 @@ def pypomp_version(item, jobs):
     """
     by_version = {}
     for job, v in jobs:
+        if v in SAME_CODE_RELEASE:
+            RC_SEEN.add(v)
+            v = SAME_CODE_RELEASE[v]
         by_version.setdefault(v, []).append(job)
     # Version handles release candidates such as 1.3.0rc1.
     recorded = sorted((v for v in by_version if v is not None), key=Version)
@@ -640,6 +648,27 @@ tbl_libraries_version = pypomp_version("tbl-libraries", [
     for m in TIMING_MODELS
     for c in ["pypomp", "pypomp_cute"]
 ])
+# Every JAX-based run behind the paper's results (Pypomp, pfjax, and cuthbert)
+# used the same JAX release, which the benchmark appendix states.
+bench_jax_versions = {
+    "timing": {t[b]["meta"]["jax_version"] for t in timing.values() for b in t if b != "R"},
+    "scaling": {d["jax_version"] for d in scaling_meta.values()},
+    "samplers": {f["meta"]["jax_version"] for f in SAMPLER_FILES.values()},
+    "big_measles": {big_meta["jax_version"]},
+    "library_comparison": {
+        lib_result(m, c)["versions"]["jax"]
+        for m in TIMING_MODELS for c in ["pypomp", "pypomp_cute", *JAX_LIBS]
+    },
+}
+assert len(set().union(*bench_jax_versions.values())) == 1, bench_jax_versions
+bench_jax_version = bench_jax_versions["timing"].pop()
+RC_NOTE = (
+    "^[The benchmarks ran Pypomp "
+    + " and ".join(sorted(RC_SEEN))
+    + ", a release candidate whose code is identical to the release named here.]"
+    if RC_SEEN else ""
+)
+
 # The text says whether the library comparison used the release in @tbl-timing-full.
 lib_release_text = (
     "the same Pypomp release" if tbl_libraries_version == tbl_timing_full_version
@@ -931,7 +960,8 @@ latex_table(
 Wall-clock time in seconds for IF2 and for particle filter (PF) evaluation described in Appendix -@sec-benchmarks, for Pypomp `{python} tbl_timing_full_version`. Pypomp IF2 and PF times include JIT compilation. Pypomp GPU times are with its default XLA backend and with its CuTe backend. Software ratio is the pomp (or panelPomp) time divided by the Pypomp time on a 36-core node, and total ratio is the pomp time divided by the Pypomp GPU time with each backend. These workloads do not saturate the GPU, so the total ratios understate its throughput; the peak columns of @tbl-timing give the GPU's highest measured IF2 throughput. `{python} version_warning("tbl-timing-full")`
 :::
 
-@tbl-timing benchmarks Pypomp `{python} tbl_timing_full_version` against pomp `{python} pomp_bench_version` and panelPomp `{python} panelpomp_bench_version`.
+@tbl-timing benchmarks Pypomp `{python} Markdown(tbl_timing_full_version + RC_NOTE)` against pomp `{python} pomp_bench_version` and panelPomp `{python} panelpomp_bench_version`.
+All Pypomp, `pfjax`, and `cuthbert` runs in this paper used JAX `{python} bench_jax_version`.
 R pomp and Pypomp run the same workload in a given benchmark.
 CPU runs used 36-core nodes with `{python} cpu_bench_desc`, and GPU runs used one NVIDIA `{python} gpu_name`.
 Each benchmark runs `{python} wl_nstarts` IF2 searches from the same starting points and then runs replicate particle filters at each search's IF2 estimate, with as many particles per filter as per search.
