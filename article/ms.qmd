@@ -735,8 +735,8 @@ Pypomp provides P&P inference methods extending PF: maximum likelihood parameter
 Pypomp focuses on P&P PF-based methods because they have proved effective in scientific applications in epidemiology [@subramanian21; @fox22; @wen24], ecology [@augermethe21; @marino19; @blackwood13], finance [@breto14], robotics [@jonschkowski18], and other domains where nonlinear mechanistic stochastic dynamic models are pertinent.
 Pypomp is not limited to PF methods, and includes, for example, the approximate Bayesian computation (ABC) P&P algorithm of @marjoram03.
 
-Pypomp provides a framework for specifying models and inference methods, a range of pre-built models and methods, and diagnostic tools to assist practical data analysis.
-Thus, Pypomp supports complete data analysis workflows, facilitating the evaluation of a range of models and statistical methods.
+Pypomp provides a framework for specifying models and inference methods, a range of pre-built models
+ and methods, and diagnostic tools, supporting complete data analysis workflows.
 Models and methods share an interface so that new models can readily be analyzed using a range of pre-existing methods, and new methods can be tested on pre-existing models.
 These design features are inherited from the R package pomp [@king16].
 The method interface of Pypomp (and pomp) is not limited to P&P algorithms, though theoretical obstacles have limited the practical scope of some non-P&P algorithms such as Expectation-Maximization and Markov chain Monte Carlo [@roberts01; @karppinen24].
@@ -758,9 +758,10 @@ MCAP algorithms can lead to efficient inference even in a limit where the Monte 
 Algorithms to take advantage of JIT compilation, AD, and GPUs are an area of active development.
 Pypomp implements the MOP P&P DPF algorithm of @tan24, with the resulting derivative being called DMOP.
 The `train` method implements DMOP with Adam SGD, and this is especially effective when provided with an IF2 warm start [@tan24].
-Pypomp includes approximate inverse-CDF samplers without data-dependent loops for use in `rproc` and `rmeas` [@giles16; @giles24; @temme92].
+Pypomp includes approximate inverse-CDF samplers without data-dependent loops for use in `rproc` and `rmeas` [@giles16; @giles24; @temme_beta92; @temme92].
 The exact `jax.random` samplers loop through rejection sampling, which is inefficient on GPUs, and its approximate samplers do not include the binomial distribution.
-The Pypomp samplers include the binomial, run at least as fast as the approximate `jax.random` samplers, and have a Wasserstein distance from the true distribution of at most `{python} f"{max_w1_norm * 100:.3f}"`% of a standard deviation, `{python} fmt_range(sampler_w1_gain, 0)` times smaller than for the approximate `jax.random` samplers (Appendix -@sec-samplers).
+The Pypomp samplers include the binomial, run at least as fast as the approximate `jax.random` samplers, and have a Wasserstein distance from the true distribution of at most `{python} f"{max_w1_norm * 100:.3f}"`% of a standard deviation.
+Compared to the approximate `jax.random` samplers, the Wasserstein distances for the Pypomp samplers are `{python} fmt_range(sampler_w1_gain, 0)` times smaller for Poisson and gamma (Appendix -@sec-samplers).
 
 ::: {#tbl-timing}
 ```{python}
@@ -811,9 +812,9 @@ Pypomp includes models for historical monthly cholera mortality in Dhaka, Bangla
 
 A collection of POMP models is a PanelPOMP [@breto20], and each constituent POMP is called a _unit_.
 Parameters may be unit-specific or shared between units.
-Marginalized panel iterated filtering (MPIF, implemented as `mpif`) [@wheeler25] and `train` provide likelihood maximization for models of class `PanelPomp`.
+Marginalized panel iterated filtering (MPIF, implemented as `PanelPomp.mif`) [@wheeler25] and `train` provide likelihood maximization for models of class `PanelPomp`.
 
-Below, we demonstrate maximum likelihood estimation with IF2 (`mif`) followed by refinement using SGD (`train`) and then log-likelihood evaluation using PF (`pfilter`), on the `spx` model.
+Below, we demonstrate maximum likelihood estimation with IF2 (`Pomp.mif`) followed by refinement using SGD (`train`) and then log-likelihood evaluation using PF (`pfilter`), on the `spx` model.
 Each method stores its convergence records, execution time, and arguments in the `results_history` attribute of the `Pomp` object, enabling sequential method chaining and diagnostic investigation by helper methods such as `traces`.
 
 ```{=latex}
@@ -844,12 +845,12 @@ We compared Pypomp on an NVIDIA `{python} gpu_name.removesuffix(" Server Edition
 @tbl-timing shows four models with different performance bottlenecks that can be encountered in practice (details in Appendix -@sec-benchmarks).
 Efficiency peaks when the GPU is saturated, and for small tasks CuTe's longer compilation can outweigh its faster iterations (Appendix -@sec-scaling).
 
-To assess the speed of Pypomp compared to other GPU-based particle filter libraries, we ran  the same particle filter workloads in five other Python libraries (Appendix -@sec-libraries).
-Once compiled, Pypomp was the fastest of these GPU libraries on all four models: with the same random variable samplers, `pfjax` and `cuthbert` took `{python} fmt_range(lib_same_samplers_cute, 1)` times as long as Pypomp with its CuTe backend.
+To assess the speed of Pypomp compared to other particle filter libraries, we ran the same particle filter workloads in five other Python libraries on GPU or CPU (Appendix -@sec-libraries).
+Once compiled, Pypomp was the fastest of these libraries on all four models: with the same random variable samplers, `pfjax` and `cuthbert` took `{python} fmt_range(lib_same_samplers_cute, 1)` times as long as Pypomp with its CuTe backend.
 
 # Governance and Acknowledgments {#sec-conclusion}
 
-The source code and unit tests (including linear Gaussian validation) are at <https://github.com/pypomp/pypomp>, and cross-checks against pomp for `spx`, `dhaka`, and `UKMeasles` are at <https://github.com/pypomp/quant>.
+The source code and unit tests (including linear Gaussian validation) are at <https://github.com/pypomp/pypomp>, and cross-checks against pomp are at <https://github.com/pypomp/quant>.
 The project is run by the Pypomp organization (<https://github.com/pypomp>) under democratic governance rules welcoming community contributions.
 This work is supported by National Science Foundation grants OAC-2607869 and OAC-2607870.
 The developers acknowledge coding assistance from AI models by OpenAI, Anthropic, and Google.
@@ -1256,7 +1257,7 @@ Time in nanoseconds per draw for the default `pypomp.random` samplers in Pypomp 
 This is poorly adapted to GPU architecture, since GPU threads that run synchronously wait for the slowest one.
 To address this, `jax.random` also has approximate Poisson and gamma samplers without loops (`method="approximate"`), but none for the binomial.
 `pypomp.random` provides approximate inverse-CDF samplers without data-dependent loops for all three distributions.
-By default, each evaluates a rational approximation to an asymptotic expansion of the inverse CDF: Giles's expansion for the Poisson [@giles16], Temme's inversion of the incomplete beta function for the binomial [@temme_beta92; @giles24], and an expansion in a standard normal variate for the gamma, applied at a boosted shape parameter for accuracy at small shapes.
+By default, each evaluates a rational approximation to an asymptotic expansion of the inverse CDF: Giles's expansion for the Poisson [@giles16], Temme's inversion of the incomplete beta function for the binomial [@temme_beta92; @giles24], and an expansion in a standard normal variate for the gamma, applied at a boosted shape parameter for accuracy at small shapes [@temme92; @luu15; @stuart62; @sanathanan63].
 The Poisson and binomial samplers sum the probability mass function exactly for small counts.
 
 @tbl-samplers gives the time per draw of each sampler.
@@ -1311,6 +1312,6 @@ This deletes the period if there's no space.
 
 For comparison, we estimated how long the same computation would take with panelPomp on a 36-core CPU node.
 We measured panelPomp's cost per particle, per IF2 iteration, and per town on the 4-town panel in @tbl-timing-full, which covers the same period with the same daily time step, and scaled it linearly to the full computation.
-We assume panelPomp fits the towns jointly with MPIF, as Pypomp did, so each search runs on one core and does not parallelize across units -- this would be necessary in the general case when using shared parameters.
+We assume panelPomp fits the towns jointly with MPIF, as Pypomp did, so each search runs on one core and does not parallelize across units --- this would be necessary in the general case when using shared parameters.
 By this estimate, R would need about `{python} r_big_months` months, `{python} big_speedup` times longer than the GPU with the CuTe backend, and about `{python} r_big_1core_years` years on a single core, so the GPU delivered the throughput of about `{python} big_core_ratio` CPU cores running R.
 The wall-clock time can be reduced further by spreading the searches over multiple GPUs.
