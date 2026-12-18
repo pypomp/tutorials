@@ -76,7 +76,7 @@ fresh: clean
 skip_code:
 	quarto render ms.qmd --to pdf --no-execute
 
-arxiv: ms.tex
+arxiv: ms.pdf
 	$(PDFLATEX) ms
 	$(BIBTEX) ms
 	$(PDFLATEX) ms

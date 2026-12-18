@@ -855,12 +855,6 @@ The project is run by the Pypomp organization (<https://github.com/pypomp>) unde
 This work is supported by National Science Foundation grants OAC-2607869 and OAC-2607870.
 The developers acknowledge coding assistance from AI models by OpenAI, Anthropic, and Google.
 
-# References {.unnumbered}
-
-::: {#refs}
-:::
-
-
 \appendix
 
 # Full benchmark results {#sec-benchmarks}
@@ -1315,3 +1309,8 @@ We measured panelPomp's cost per particle, per IF2 iteration, and per town on th
 We assume panelPomp fits the towns jointly with MPIF, as Pypomp did, so each search runs on one core and does not parallelize across units --- this would be necessary in the general case when using shared parameters.
 By this estimate, R would need about `{python} r_big_months` months, `{python} big_speedup` times longer than the GPU with the CuTe backend, and about `{python} r_big_1core_years` years on a single core, so the GPU delivered the throughput of about `{python} big_core_ratio` CPU cores running R.
 The wall-clock time can be reduced further by spreading the searches over multiple GPUs.
+
+# References {.unnumbered}
+
+::: {#refs}
+:::
